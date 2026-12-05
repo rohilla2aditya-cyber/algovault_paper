@@ -8,7 +8,7 @@ from datetime import datetime
 import time
 
 # --- PAGE CONFIG ---
-st.set_page_config(page_title="AlgoVault Paper Trader", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="AlgoVault Paper Trader", page_icon="logo.svg", layout="wide", initial_sidebar_state="collapsed")
 
 # --- THEME STATE ---
 if "dark_mode" not in st.session_state:
@@ -17,7 +17,7 @@ if "dark_mode" not in st.session_state:
 # Top Header & Theme Toggle
 head_col1, head_col2 = st.columns([5, 1])
 with head_col1:
-    st.title("⚡ AlgoVault — Live Paper Trading Engine")
+    st.title("🛡️ AlgoVault — Live Paper Trading Engine")
 with head_col2:
     st.write("")
     st.session_state.dark_mode = st.toggle("🌙 Dark Mode", value=st.session_state.dark_mode)
