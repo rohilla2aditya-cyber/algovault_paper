@@ -7,16 +7,7 @@ import yfinance as yf
 from datetime import datetime
 import time
 import plotly.graph_objects as go
-                name="EMA_21",
-            )
-        )
-        fig.update_layout(
-            height=420,
-            xaxis_rangeslider_visible=False,
-            template="plotly_dark" if st.session_state.dark_mode else "plotly_white",
-            margin=dict(l=10, r=10, t=30, b=10),
-        )
-        st.plotly_chart(fig, use_container_width=True)
+
 # --- PAGE CONFIG ---
 st.set_page_config(page_title="AlgoVault Paper Trader", page_icon="logo.svg", layout="wide", initial_sidebar_state="collapsed")
 
