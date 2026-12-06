@@ -194,11 +194,12 @@ def run_algo_engine(watchlist, interval):
 # --- TOP CONTROLS ---
 col1, col2, col3 = st.columns([2, 1, 1])
 with col1:
-    watchlist = st.multiselect(
-        "Active Watchlist Stocks",
-        ["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS"],
-        default=["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS"]
-    )        custom_raw = st.text_input(
+   watchlist = st.multiselect(
+            "Active Watchlist Stocks",
+            ["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS"],
+            default=["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS"],
+        )
+        custom_raw = st.text_input(
             "Add Custom Stock / Index",
             placeholder="e.g. ^NSEI, ^NSEBANK, WIPRO.NS",
             help="NSE stocks ke liye .NS aur indices ke liye ^ prefix use karein.",
