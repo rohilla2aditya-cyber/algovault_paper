@@ -135,6 +135,34 @@ def fetch_candles(symbol, interval="5m"):
         df.columns = df.columns.get_level_values(0)
     df = df.reset_index()
     return df
+    # Ensure strategy_type column exists even on older DB
+cols = [row[1] for row in c.execute("PRAGMA table_info(strategies)").fetchall()]
+if "strategy_type" not in cols:
+    c.execute("ALTER TABLE strategies ADD COLUMN strategy_type TEXT DEFAULT 'EMA_CROSSOVER'")
+    conn.commit()
+
+
+def check_strategy_signal(df, strat):
+    stype = strat.get("strategy_type") or "EMA_CROSSOVER"
+    df = df.copy()
+    df["fast"] = df["Close"].ewm(span=int(strat["fast_ema"]), adjust=False).mean()
+    df["slow"] = df["Close"].ewm(span=int(strat["slow_ema"]), adjust=False).mean()
+    df["rsi"] = compute_rsi(df["Close"])
+
+    prev_fast, curr_fast = df["fast"].iloc[-2], df["fast"].iloc[-1]
+    prev_slow, curr_slow = df["slow"].iloc[-2], df["slow"].iloc[-1]
+    prev_rsi, curr_rsi = df["rsi"].iloc[-2], df["rsi"].iloc[-1]
+    curr_close = float(df["Close"].iloc[-1])
+
+    rsi_ok = (curr_rsi >= strat["rsi_min"]) if strat["use_rsi"] == 1 else True
+
+    if stype == "RSI_REVERSAL":
+        return (prev_rsi < strat["rsi_min"]) and (curr_rsi >= strat["rsi_min"])
+    elif stype == "EMA_TREND":
+        return (curr_close > curr_fast) and (curr_fast > curr_slow) and rsi_ok
+    else:
+        crossover = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
+        return crossover and rsi_ok
 def run_algo_engine(watchlist, interval):
     strategies = pd.read_sql_query("SELECT * FROM strategies WHERE active=1", conn)
     open_trades = pd.read_sql_query("SELECT * FROM trades WHERE status='OPEN'", conn)
