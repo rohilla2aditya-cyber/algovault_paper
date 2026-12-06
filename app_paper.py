@@ -288,7 +288,19 @@ if st.button("▶ Run Algo Scan Now") or auto_run:
                 st.info(lg)
         else:
             st.caption(f"Last scanned at {datetime.now().strftime('%H:%M:%S')} — No new entry/exit triggers.")
-
+# --- LIVE PRICE & EMA CHART ---
+if watchlist:
+    chart_sym = st.selectbox("📈 Chart Symbol", watchlist, key="main_chart_sym")
+    df_chart = fetch_candles(chart_sym, timeframe)
+    if not df_chart.empty and len(df_chart) >= 21:
+        plot_df = df_chart.copy()
+        plot_df["EMA_9"] = plot_df["Close"].ewm(span=9, adjust=False).mean()
+        plot_df["EMA_21"] = plot_df["Close"].ewm(span=21, adjust=False).mean()
+        if "Datetime" in plot_df.columns:
+            plot_df = plot_df.set_index("Datetime")
+        elif "Date" in plot_df.columns:
+            plot_df = plot_df.set_index("Date")
+        st.line_chart(plot_df[["Close", "EMA_9", "EMA_21"]].tail(80))
 st.divider()
 
 # --- TABS ---
