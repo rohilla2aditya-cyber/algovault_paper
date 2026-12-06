@@ -6,7 +6,17 @@ import numpy as np
 import yfinance as yf
 from datetime import datetime
 import time
-
+import plotly.graph_objects as go
+                name="EMA_21",
+            )
+        )
+        fig.update_layout(
+            height=420,
+            xaxis_rangeslider_visible=False,
+            template="plotly_dark" if st.session_state.dark_mode else "plotly_white",
+            margin=dict(l=10, r=10, t=30, b=10),
+        )
+        st.plotly_chart(fig, use_container_width=True)
 # --- PAGE CONFIG ---
 st.set_page_config(page_title="AlgoVault Paper Trader", page_icon="logo.svg", layout="wide", initial_sidebar_state="collapsed")
 
@@ -301,8 +311,52 @@ if watchlist:
         elif "Date" in plot_df.columns:
             plot_df = plot_df.set_index("Date")
         st.line_chart(plot_df[["Close", "EMA_9", "EMA_21"]].tail(80))
-st.divider()
+import plotly.graph_objects as go
+# --- LIVE CANDLESTICK & EMA CHART ---
+if watchlist:
+    chart_sym = st.selectbox("🕯️ Chart Symbol", watchlist, key="main_chart_sym")
+    df_chart = fetch_candles(chart_sym, timeframe)
+    if not df_chart.empty and len(df_chart) >= 21:
+        plot_df = df_chart.copy()
+        plot_df["EMA_9"] = plot_df["Close"].ewm(span=9, adjust=False).mean()
+        plot_df["EMA_21"] = plot_df["Close"].ewm(span=21, adjust=False).mean()
 
+        x_col = "Datetime" if "Datetime" in plot_df.columns else ("Date" if "Date" in plot_df.columns else None)
+        x_vals = plot_df[x_col].tail(80) if x_col else plot_df.tail(80).index
+        sub_df = plot_df.tail(80)
+
+        fig = go.Figure()
+        fig.add_trace(
+            go.Candlestick(
+                x=x_vals,
+                open=sub_df["Open"],
+                high=sub_df["High"],
+                low=sub_df["Low"],
+                close=sub_df["Close"],
+                name="Candles",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=x_vals,
+                y=sub_df["EMA_9"],
+                mode="lines",
+                name="EMA_9",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=x_vals,
+                y=sub_df["EMA_21"],
+                mode="lines",
+                fig.update_layout(
+            height=420,
+            xaxis_rangeslider_visible=False,
+            template="plotly_dark" if st.session_state.dark_mode else "plotly_white",
+            margin=dict(l=10, r=10, t=30, b=10),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+st.divider()
 # --- TABS ---
 tab1, tab2, tab3 = st.tabs(["📊 Open Positions", "🧠 Strategy Vault", "📜 Closed Tradebook"])
 
