@@ -194,7 +194,7 @@ def run_algo_engine(watchlist, interval):
 # --- TOP CONTROLS ---
 col1, col2, col3 = st.columns([2, 1, 1])
 with col1:
-   watchlist = st.multiselect(
+        watchlist = st.multiselect(
             "Active Watchlist Stocks",
             ["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS"],
             default=["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS"],
