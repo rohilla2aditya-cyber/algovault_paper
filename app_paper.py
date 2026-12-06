@@ -1,4 +1,3 @@
-
 import streamlit as st
 import sqlite3
 import pandas as pd
@@ -105,10 +104,15 @@ c.execute('''CREATE TABLE IF NOT EXISTS trades (
 )''')
 conn.commit()
 
+cols = [row[1] for row in c.execute("PRAGMA table_info(strategies)").fetchall()]
+if "strategy_type" not in cols:
+    c.execute("ALTER TABLE strategies ADD COLUMN strategy_type TEXT DEFAULT 'EMA_CROSSOVER'")
+    conn.commit()
+
 c.execute("SELECT COUNT(*) FROM strategies")
 if c.fetchone()[0] == 0:
-    c.execute("INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active) VALUES (?,?,?,?,?,?,?,?,?)",
-              ("EMA_9_21_Momentum", 9, 21, 1, 55, 0.5, 1.5, 10, 1))
+    c.execute("INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?)",
+              ("EMA_9_21_Momentum", 9, 21, 1, 55, 0.5, 1.5, 10, 1, "EMA_CROSSOVER"))
     conn.commit()
 
 # --- HELPER FUNCTIONS ---
@@ -136,12 +140,6 @@ def fetch_candles(symbol, interval="5m"):
         df.columns = df.columns.get_level_values(0)
     df = df.reset_index()
     return df
-    # Ensure strategy_type column exists even on older DB
-cols = [row[1] for row in c.execute("PRAGMA table_info(strategies)").fetchall()]
-if "strategy_type" not in cols:
-    c.execute("ALTER TABLE strategies ADD COLUMN strategy_type TEXT DEFAULT 'EMA_CROSSOVER'")
-    conn.commit()
-
 
 def check_strategy_signal(df, strat):
     stype = strat.get("strategy_type") or "EMA_CROSSOVER"
@@ -164,6 +162,7 @@ def check_strategy_signal(df, strat):
     else:
         crossover = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
         return crossover and rsi_ok
+
 def run_algo_engine(watchlist, interval):
     strategies = pd.read_sql_query("SELECT * FROM strategies WHERE active=1", conn)
     open_trades = pd.read_sql_query("SELECT * FROM trades WHERE status='OPEN'", conn)
@@ -205,18 +204,7 @@ def run_algo_engine(watchlist, interval):
             if already_open:
                 continue
 
-            df['fast'] = df['Close'].ewm(span=int(strat['fast_ema']), adjust=False).mean()
-            df['slow'] = df['Close'].ewm(span=int(strat['slow_ema']), adjust=False).mean()
-            df['rsi'] = compute_rsi(df['Close'])
-
-            prev_fast, curr_fast = df['fast'].iloc[-2], df['fast'].iloc[-1]
-            prev_slow, curr_slow = df['slow'].iloc[-2], df['slow'].iloc[-1]
-            curr_rsi = df['rsi'].iloc[-1]
-
-            crossover = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
-            rsi_ok = (curr_rsi >= strat['rsi_min']) if strat['use_rsi'] == 1 else True
-
-            if crossover and rsi_ok:
+            if check_strategy_signal(df, strat):
                 sl_px = round(ltp * (1 - strat['sl_pct'] / 100), 2)
                 tp_px = round(ltp * (1 + strat['tp_pct'] / 100), 2)
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -231,22 +219,22 @@ def run_algo_engine(watchlist, interval):
 # --- TOP CONTROLS ---
 col1, col2, col3 = st.columns([2, 1, 1])
 with col1:
-        watchlist = st.multiselect(
-            "Active Watchlist Stocks",
-            ["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS"],
-            default=["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS"],
-        )
-        custom_raw = st.text_input(
-            "Add Custom Stock / Index",
-            placeholder="e.g. ^NSEI, ^NSEBANK, WIPRO.NS",
-            help="NSE stocks ke liye .NS aur indices ke liye ^ prefix use karein.",
-        )
-        custom_symbols = [
-            sym.strip().upper()
-            for sym in custom_raw.split(",")
-            if sym.strip()
-        ]
-        watchlist = list(dict.fromkeys(list(watchlist) + custom_symbols))
+    watchlist = st.multiselect(
+        "Active Watchlist Stocks",
+        ["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS"],
+        default=["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS"],
+    )
+    custom_raw = st.text_input(
+        "Add Custom Stock / Index",
+        placeholder="e.g. ^NSEI, ^NSEBANK, WIPRO.NS",
+        help="NSE stocks ke liye .NS aur indices ke liye ^ prefix use karein.",
+    )
+    custom_symbols = [
+        sym.strip().upper()
+        for sym in custom_raw.split(",")
+        if sym.strip()
+    ]
+    watchlist = list(dict.fromkeys(list(watchlist) + custom_symbols))
 with col2:
     timeframe = st.selectbox("Candle Timeframe", ["1m", "5m", "15m", "30m", "1h", "1d"], index=1)
 with col3:
@@ -264,6 +252,7 @@ m1.metric("Virtual Capital", f"₹{100000 + realized_pnl:,.2f}", f"₹{realized_
 m2.metric("Realized P&L", f"₹{realized_pnl:,.2f}")
 m3.metric("Open Positions", len(open_df))
 m4.metric("Total Closed Trades", len(closed_df))
+
 # --- EXTENDED ANALYTICS (WIN RATE & PROFIT FACTOR) ---
 total_closed = len(closed_df)
 winning_trades = closed_df[closed_df["pnl"] > 0] if total_closed > 0 else pd.DataFrame()
@@ -279,30 +268,15 @@ a_col1, a_col2, a_col3 = st.columns(3)
 a_col1.metric("Win Rate", f"{win_rate:.1f}%", f"{len(winning_trades)}W / {len(losing_trades)}L")
 a_col2.metric("Profit Factor", pf_display)
 a_col3.metric("Gross Profit / Loss", f"₹{gross_profit:,.0f} / ₹{gross_loss:,.0f}")
+
 # --- MANUAL SCAN BUTTON ---
 if st.button("▶ Run Algo Scan Now") or auto_run:
     with st.spinner("Scanning live market data & checking strategy signals..."):
         scan_logs = run_algo_engine(watchlist, timeframe)
         if scan_logs:
             for lg in scan_logs:
-                st.toast(lg)
-                st.info(lg)
-        else:
-            st.caption(f"Last scanned at {datetime.now().strftime('%H:%M:%S')} — No new entry/exit triggers.")
-# --- LIVE PRICE & EMA CHART ---
-if watchlist:
-    chart_sym = st.selectbox("📈 Chart Symbol", watchlist, key="main_chart_sym")
-    df_chart = fetch_candles(chart_sym, timeframe)
-    if not df_chart.empty and len(df_chart) >= 21:
-        plot_df = df_chart.copy()
-        plot_df["EMA_9"] = plot_df["Close"].ewm(span=9, adjust=False).mean()
-        plot_df["EMA_21"] = plot_df["Close"].ewm(span=21, adjust=False).mean()
-        if "Datetime" in plot_df.columns:
-            plot_df = plot_df.set_index("Datetime")
-        elif "Date" in plot_df.columns:
-            plot_df = plot_df.set_index("Date")
-        st.line_chart(plot_df[["Close", "EMA_9", "EMA_21"]].tail(80))
-import plotly.graph_objects as go
+                st.caption(lg)
+
 # --- LIVE CANDLESTICK & EMA CHART ---
 if watchlist:
     chart_sym = st.selectbox("🕯️ Chart Symbol", watchlist, key="main_chart_sym")
@@ -340,16 +314,18 @@ if watchlist:
                 x=x_vals,
                 y=sub_df["EMA_21"],
                 mode="lines",
-                fig.update_layout(
+                name="EMA_21",
+            )
+        )
+        fig.update_layout(
             height=420,
             xaxis_rangeslider_visible=False,
             template="plotly_dark" if st.session_state.dark_mode else "plotly_white",
             margin=dict(l=10, r=10, t=30, b=10),
         )
         st.plotly_chart(fig, use_container_width=True)
-st.divider()
-# --- TABS ---
-tab1, tab2, tab3 = st.tabs(["📊 Open Positions", "🧠 Strategy Vault", "📜 Closed Tradebook"])
+
+tab1, tab2, tab3 = st.tabs(["📂 Open Positions", "🧠 Strategy Vault", "📜 Trade History"])
 
 with tab1:
     if open_df.empty:
