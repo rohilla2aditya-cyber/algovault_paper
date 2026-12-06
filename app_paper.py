@@ -119,14 +119,22 @@ def compute_rsi(series, period=14):
     return 100 - (100 / (1 + rs))
 
 def fetch_candles(symbol, interval="5m"):
-    df = yf.download(symbol, period="5d", interval=interval, progress=False)
+    if interval == "1m":
+        period = "5d"
+    elif interval in ["5m", "15m", "30m"]:
+        period = "10d"
+    elif interval in ["1h", "60m"]:
+        period = "1mo"
+    else:
+        period = "1y"
+
+    df = yf.download(symbol, period=period, interval=interval, progress=False)
     if df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df.reset_index()
     return df
-
 def run_algo_engine(watchlist, interval):
     strategies = pd.read_sql_query("SELECT * FROM strategies WHERE active=1", conn)
     open_trades = pd.read_sql_query("SELECT * FROM trades WHERE status='OPEN'", conn)
