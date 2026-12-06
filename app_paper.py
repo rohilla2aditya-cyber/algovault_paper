@@ -219,7 +219,7 @@ with col1:
         ]
         watchlist = list(dict.fromkeys(list(watchlist) + custom_symbols))
 with col2:
-    timeframe = st.selectbox("Candle Timeframe", ["1m", "5m", "15m"], index=1)
+    timeframe = st.selectbox("Candle Timeframe", ["1m", "5m", "15m", "30m", "1h", "1d"], index=1)
 with col3:
     st.write("")
     auto_run = st.toggle("🔄 Auto-Run Loop (60s)", value=False)
