@@ -198,7 +198,17 @@ with col1:
         "Active Watchlist Stocks",
         ["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS"],
         default=["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS"]
-    )
+    )        custom_raw = st.text_input(
+            "Add Custom Stock / Index",
+            placeholder="e.g. ^NSEI, ^NSEBANK, WIPRO.NS",
+            help="NSE stocks ke liye .NS aur indices ke liye ^ prefix use karein.",
+        )
+        custom_symbols = [
+            sym.strip().upper()
+            for sym in custom_raw.split(",")
+            if sym.strip()
+        ]
+        watchlist = list(dict.fromkeys(list(watchlist) + custom_symbols))
 with col2:
     timeframe = st.selectbox("Candle Timeframe", ["1m", "5m", "15m"], index=1)
 with col3:
