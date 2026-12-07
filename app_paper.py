@@ -274,16 +274,34 @@ if scan_clicked or auto_run:
             st.rerun()
 
 # --- PORTFOLIO METRICS ---
+# --- PORTFOLIO METRICS (WITH LIVE UNREALIZED P&L) ---
 all_trades = pd.read_sql_query("SELECT * FROM trades", conn)
 closed_df = all_trades[all_trades['status'] == 'CLOSED']
-open_df = all_trades[all_trades['status'] == 'OPEN']
+open_df = all_trades[all_trades['status'] == 'OPEN'].copy()
 realized_pnl = closed_df['pnl'].sum() if not closed_df.empty else 0.0
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Virtual Capital", f"₹{100000 + realized_pnl:,.2f}", f"₹{realized_pnl:,.2f}")
+unrealized_pnl = 0.0
+if not open_df.empty:
+    ltp_list = []
+    upnl_list = []
+    for _, r in open_df.iterrows():
+        df_live = fetch_candles(r['symbol'], timeframe)
+        curr_ltp = float(df_live['Close'].iloc[-1]) if not df_live.empty else float(r['entry_price'])
+        trade_upnl = round((curr_ltp - float(r['entry_price'])) * int(r['qty']), 2)
+        ltp_list.append(round(curr_ltp, 2))
+        upnl_list.append(trade_upnl)
+    open_df["Live LTP"] = ltp_list
+    open_df["Unrealized P&L"] = upnl_list
+    unrealized_pnl = sum(upnl_list)
+
+net_pnl = realized_pnl + unrealized_pnl
+
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Virtual Capital", f"₹{100000 + net_pnl:,.2f}", f"₹{net_pnl:,.2f}")
 m2.metric("Realized P&L", f"₹{realized_pnl:,.2f}")
-m3.metric("Open Positions", len(open_df))
-m4.metric("Total Closed Trades", len(closed_df))
+m3.metric("Unrealized P&L", f"₹{unrealized_pnl:,.2f}")
+m4.metric("Open Positions", len(open_df))
+m5.metric("Closed Trades", len(closed_df))
 
 # --- EXTENDED ANALYTICS (WIN RATE & PROFIT FACTOR) ---
 total_closed = len(closed_df)
