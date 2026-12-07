@@ -10,9 +10,11 @@ import plotly.graph_objects as go
 # --- PAGE CONFIG ---
 st.set_page_config(page_title="AlgoVault Paper Trader", page_icon="logo.svg", layout="wide", initial_sidebar_state="collapsed")
 
-# --- THEME STATE ---
+# --- THEME & LOG STATE ---
 if "dark_mode" not in st.session_state:
     st.session_state.dark_mode = True
+if "last_scan_logs" not in st.session_state:
+    st.session_state.last_scan_logs = []
 
 # Top Header & Theme Toggle
 head_col1, head_col2 = st.columns([5, 1])
@@ -84,7 +86,8 @@ c.execute('''CREATE TABLE IF NOT EXISTS strategies (
     sl_pct REAL,
     tp_pct REAL,
     qty INTEGER,
-    active INTEGER DEFAULT 1
+    active INTEGER DEFAULT 1,
+    strategy_type TEXT DEFAULT 'EMA_TREND'
 )''')
 
 c.execute('''CREATE TABLE IF NOT EXISTS trades (
@@ -106,13 +109,15 @@ conn.commit()
 
 cols = [row[1] for row in c.execute("PRAGMA table_info(strategies)").fetchall()]
 if "strategy_type" not in cols:
-    c.execute("ALTER TABLE strategies ADD COLUMN strategy_type TEXT DEFAULT 'EMA_CROSSOVER'")
+    c.execute("ALTER TABLE strategies ADD COLUMN strategy_type TEXT DEFAULT 'EMA_TREND'")
     conn.commit()
 
 c.execute("SELECT COUNT(*) FROM strategies")
 if c.fetchone()[0] == 0:
-    c.execute("INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?)",
-              ("EMA_9_21_Momentum", 9, 21, 1, 55, 0.5, 1.5, 10, 1, "EMA_CROSSOVER"))
+    c.execute(
+        "INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("EMA_9_21_Trend", 9, 21, 1, 55, 0.5, 1.5, 10, 1, "EMA_TREND"),
+    )
     conn.commit()
 
 # --- HELPER FUNCTIONS ---
@@ -142,35 +147,44 @@ def fetch_candles(symbol, interval="5m"):
     return df
 
 def check_strategy_signal(df, strat):
-    stype = strat.get("strategy_type") or "EMA_CROSSOVER"
+    stype = strat.get("strategy_type") or "EMA_TREND"
     df = df.copy()
     df["fast"] = df["Close"].ewm(span=int(strat["fast_ema"]), adjust=False).mean()
     df["slow"] = df["Close"].ewm(span=int(strat["slow_ema"]), adjust=False).mean()
     df["rsi"] = compute_rsi(df["Close"])
 
-    prev_fast, curr_fast = df["fast"].iloc[-2], df["fast"].iloc[-1]
-    prev_slow, curr_slow = df["slow"].iloc[-2], df["slow"].iloc[-1]
-    prev_rsi, curr_rsi = df["rsi"].iloc[-2], df["rsi"].iloc[-1]
-    curr_close = float(df["Close"].iloc[-1])
+    # Closed candles (-2 = last completed candle, -3 = previous completed candle)
+    prev_fast, curr_fast = float(df["fast"].iloc[-3]), float(df["fast"].iloc[-2])
+    prev_slow, curr_slow = float(df["slow"].iloc[-3]), float(df["slow"].iloc[-2])
+    prev_rsi, curr_rsi = float(df["rsi"].iloc[-3]), float(df["rsi"].iloc[-2])
+    curr_close = float(df["Close"].iloc[-2])
 
-    rsi_ok = (curr_rsi >= strat["rsi_min"]) if strat["use_rsi"] == 1 else True
+    rsi_ok = (curr_rsi >= strat["rsi_min"]) if int(strat["use_rsi"]) == 1 else True
 
     if stype == "RSI_REVERSAL":
-        return (prev_rsi < strat["rsi_min"]) and (curr_rsi >= strat["rsi_min"])
+        triggered = (prev_rsi < strat["rsi_min"]) and (curr_rsi >= strat["rsi_min"])
     elif stype == "EMA_TREND":
-        return (curr_close > curr_fast) and (curr_fast > curr_slow) and rsi_ok
+        triggered = (curr_close > curr_fast) and (curr_fast > curr_slow) and rsi_ok
     else:
         crossover = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
-        return crossover and rsi_ok
+        triggered = crossover and rsi_ok
+
+    debug_info = f"Close: {curr_close:.2f} | Fast EMA: {curr_fast:.2f} | Slow EMA: {curr_slow:.2f} | RSI: {curr_rsi:.1f}"
+    return triggered, debug_info
 
 def run_algo_engine(watchlist, interval):
     strategies = pd.read_sql_query("SELECT * FROM strategies WHERE active=1", conn)
     open_trades = pd.read_sql_query("SELECT * FROM trades WHERE status='OPEN'", conn)
     logs = []
 
+    if strategies.empty:
+        logs.append("⚠️ Koi bhi active strategy nahi hai! Strategy Vault mein jaakar strategy add karein.")
+        return logs
+
     for sym in watchlist:
         df = fetch_candles(sym, interval)
         if len(df) < 30:
+            logs.append(f"⚠️ {sym}: Enough candle data nahi mila ({len(df)} candles).")
             continue
 
         ltp = float(df['Close'].iloc[-1])
@@ -193,26 +207,36 @@ def run_algo_engine(watchlist, interval):
             if exit_reason:
                 pnl = round((exit_px - trade['entry_price']) * trade['qty'], 2)
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                c.execute("UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=?",
-                          (exit_px, pnl, now_str, trade['id']))
+                c.execute(
+                    "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=?",
+                    (exit_px, pnl, now_str, trade['id']),
+                )
                 conn.commit()
                 logs.append(f"🔴 EXIT ({exit_reason}): {sym} @ ₹{exit_px:.2f} | P&L: ₹{pnl}")
 
         # 2. CHECK ENTRY FOR EACH ACTIVE STRATEGY
         for _, strat in strategies.iterrows():
-            already_open = not open_trades[(open_trades['symbol'] == sym) & (open_trades['strategy_name'] == strat['name'])].empty
+            already_open = not open_trades[
+                (open_trades['symbol'] == sym) & (open_trades['strategy_name'] == strat['name'])
+            ].empty
             if already_open:
+                logs.append(f"⏳ {sym} ({strat['name']}): Already ek position OPEN hai.")
                 continue
 
-            if check_strategy_signal(df, strat):
+            triggered, debug_info = check_strategy_signal(df, strat)
+            if triggered:
                 sl_px = round(ltp * (1 - strat['sl_pct'] / 100), 2)
                 tp_px = round(ltp * (1 + strat['tp_pct'] / 100), 2)
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                c.execute('''INSERT INTO trades (symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
-                             VALUES (?,?,?,?,?,?,?,?,?)''',
-                          (sym, strat['name'], "BUY", int(strat['qty']), ltp, sl_px, tp_px, "OPEN", now_str))
+                c.execute(
+                    '''INSERT INTO trades (symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
+                       VALUES (?,?,?,?,?,?,?,?,?)''',
+                    (sym, strat['name'], "BUY", int(strat['qty']), ltp, sl_px, tp_px, "OPEN", now_str),
+                )
                 conn.commit()
                 logs.append(f"🟢 AUTO BUY: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
+            else:
+                logs.append(f"⚪ SKIP: {sym} [{strat['name']} - {strat.get('strategy_type', 'EMA_TREND')}] -> {debug_info}")
 
     return logs
 
@@ -240,6 +264,14 @@ with col2:
 with col3:
     st.write("")
     auto_run = st.toggle("🔄 Auto-Run Loop (60s)", value=False)
+
+# --- MANUAL SCAN TRIGGER (Runs BEFORE metrics so UI updates immediately) ---
+scan_clicked = st.button("▶ Run Algo Scan Now")
+if scan_clicked or auto_run:
+    with st.spinner("Scanning live market data & checking strategy signals..."):
+        st.session_state.last_scan_logs = run_algo_engine(watchlist, timeframe)
+        if scan_clicked:
+            st.rerun()
 
 # --- PORTFOLIO METRICS ---
 all_trades = pd.read_sql_query("SELECT * FROM trades", conn)
@@ -269,13 +301,11 @@ a_col1.metric("Win Rate", f"{win_rate:.1f}%", f"{len(winning_trades)}W / {len(lo
 a_col2.metric("Profit Factor", pf_display)
 a_col3.metric("Gross Profit / Loss", f"₹{gross_profit:,.0f} / ₹{gross_loss:,.0f}")
 
-# --- MANUAL SCAN BUTTON ---
-if st.button("▶ Run Algo Scan Now") or auto_run:
-    with st.spinner("Scanning live market data & checking strategy signals..."):
-        scan_logs = run_algo_engine(watchlist, timeframe)
-        if scan_logs:
-            for lg in scan_logs:
-                st.caption(lg)
+# --- DISPLAY LATEST SCAN LOGS ---
+if st.session_state.last_scan_logs:
+    with st.expander("📋 Latest Scan Logs (Live Engine Output)", expanded=True):
+        for lg in st.session_state.last_scan_logs:
+            st.caption(lg)
 
 # --- LIVE CANDLESTICK & EMA CHART ---
 if watchlist:
@@ -340,8 +370,10 @@ with tab1:
                 df_tmp = fetch_candles(sym, timeframe)
                 curr_px = float(df_tmp['Close'].iloc[-1])
                 pnl = round((curr_px - row.iloc[0]['entry_price']) * row.iloc[0]['qty'], 2)
-                c.execute("UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=?",
-                          (curr_px, pnl, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), exit_id))
+                c.execute(
+                    "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=?",
+                    (curr_px, pnl, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), exit_id),
+                )
                 conn.commit()
                 st.rerun()
 
@@ -350,26 +382,45 @@ with tab2:
     strat_df = pd.read_sql_query("SELECT * FROM strategies", conn)
     st.dataframe(strat_df, use_container_width=True)
 
+    # Quick Manage Existing Strategies
+    if not strat_df.empty:
+        m_col1, m_col2, m_col3 = st.columns([2, 2, 1])
+        sel_strat = m_col1.selectbox("Select Strategy to Update/Delete", strat_df["name"].tolist())
+        new_mode = m_col2.selectbox("Change Mode", ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL"], key="upd_mode")
+        if m_col2.button("Update Mode"):
+            c.execute("UPDATE strategies SET strategy_type=? WHERE name=?", (new_mode, sel_strat))
+            conn.commit()
+            st.success(f"Updated '{sel_strat}' to {new_mode}!")
+            st.rerun()
+        if m_col3.button("Delete Strategy"):
+            c.execute("DELETE FROM strategies WHERE name=?", (sel_strat,))
+            conn.commit()
+            st.warning(f"Deleted '{sel_strat}'!")
+            st.rerun()
+
     with st.form("new_strat_form"):
         st.write("➕ Add New Strategy to Vault")
         c1, c2, c3, c4 = st.columns(4)
-        s_name = c1.text_input("Strategy Name", "EMA_5_13_Scalp")
-        f_ema = c2.number_input("Fast EMA", 2, 100, 5)
-        s_ema = c3.number_input("Slow EMA", 5, 200, 13)
-        qty = c4.number_input("Quantity", 1, 1000, 10)
+        s_name = c1.text_input("Strategy Name", "EMA_5_13_Trend")
+        s_type = c2.selectbox("Strategy Type", ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL"])
+        f_ema = c3.number_input("Fast EMA", 2, 100, 5)
+        s_ema = c4.number_input("Slow EMA", 5, 200, 13)
 
-        c5, c6, c7, c8 = st.columns(4)
-        use_rsi = c5.checkbox("Use RSI Filter", True)
-        rsi_min = c6.number_input("Min RSI", 10, 90, 50)
-        sl_pct = c7.number_input("Stop-Loss (%)", 0.1, 10.0, 0.5)
-        tp_pct = c8.number_input("Target (%)", 0.1, 20.0, 1.5)
+        c5, c6, c7, c8, c9 = st.columns(5)
+        qty = c5.number_input("Quantity", 1, 1000, 10)
+        use_rsi = c6.checkbox("Use RSI Filter", False)
+        rsi_min = c7.number_input("Min RSI", 10, 90, 50)
+        sl_pct = c8.number_input("Stop-Loss (%)", 0.1, 10.0, 0.5)
+        tp_pct = c9.number_input("Target (%)", 0.1, 20.0, 1.5)
 
         if st.form_submit_button("Save Strategy"):
             try:
-                c.execute("INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active) VALUES (?,?,?,?,?,?,?,?,1)",
-                          (s_name, f_ema, s_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty))
+                c.execute(
+                    "INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,1,?)",
+                    (s_name, f_ema, s_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
+                )
                 conn.commit()
-                st.success(f"Strategy '{s_name}' saved!")
+                st.success(f"Strategy '{s_name}' ({s_type}) saved!")
                 st.rerun()
             except Exception as e:
                 st.error(f"Error: {e}")
