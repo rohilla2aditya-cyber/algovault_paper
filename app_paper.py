@@ -149,3 +149,360 @@ def fetch_candles(symbol, interval="5m"):
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
+    df = df.reset_index()
+    return df
+
+def check_strategy_signal(df, strat):
+    stype = strat.get("strategy_type") or "EMA_TREND"
+    df = df.copy()
+    df["fast"] = df["Close"].ewm(span=int(strat["fast_ema"]), adjust=False).mean()
+    df["slow"] = df["Close"].ewm(span=int(strat["slow_ema"]), adjust=False).mean()
+    df["rsi"] = compute_rsi(df["Close"])
+
+    # Closed candles (-2 = last completed candle, -3 = previous completed candle)
+    prev_fast, curr_fast = float(df["fast"].iloc[-3]), float(df["fast"].iloc[-2])
+    prev_slow, curr_slow = float(df["slow"].iloc[-3]), float(df["slow"].iloc[-2])
+    prev_rsi, curr_rsi = float(df["rsi"].iloc[-3]), float(df["rsi"].iloc[-2])
+    curr_close = float(df["Close"].iloc[-2])
+
+    rsi_min = float(strat["rsi_min"])
+    rsi_max_short = 100.0 - rsi_min
+
+    use_rsi = int(strat["use_rsi"]) == 1
+    buy_rsi_ok = (curr_rsi >= rsi_min) if use_rsi else True
+    sell_rsi_ok = (curr_rsi <= rsi_max_short) if use_rsi else True
+
+    signal_side = None
+    if stype == "RSI_REVERSAL":
+        if (prev_rsi < rsi_min) and (curr_rsi >= rsi_min):
+            signal_side = "BUY"
+        elif (prev_rsi > rsi_max_short) and (curr_rsi <= rsi_max_short):
+            signal_side = "SELL"
+    elif stype == "EMA_TREND":
+        if (curr_close > curr_fast) and (curr_fast > curr_slow) and buy_rsi_ok:
+            signal_side = "BUY"
+        elif (curr_close < curr_fast) and (curr_fast < curr_slow) and sell_rsi_ok:
+            signal_side = "SELL"
+    else:  # EMA_CROSSOVER
+        bull_cross = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
+        bear_cross = (prev_fast >= prev_slow) and (curr_fast < curr_slow)
+        if bull_cross and buy_rsi_ok:
+            signal_side = "BUY"
+        elif bear_cross and sell_rsi_ok:
+            signal_side = "SELL"
+
+    debug_info = f"Close: {curr_close:.2f} | Fast EMA: {curr_fast:.2f} | Slow EMA: {curr_slow:.2f} | RSI: {curr_rsi:.1f}"
+    return signal_side, debug_info
+
+def run_algo_engine(watchlist, interval):
+    strategies = pd.read_sql_query("SELECT * FROM strategies WHERE active=1", conn)
+    open_trades = pd.read_sql_query("SELECT * FROM trades WHERE status='OPEN'", conn)
+    logs = []
+
+    if strategies.empty:
+        logs.append("⚠️ Koi bhi active strategy nahi hai! Strategy Vault mein jaakar strategy add karein.")
+        return logs
+
+    for sym in watchlist:
+        df = fetch_candles(sym, interval)
+        if len(df) < 30:
+            logs.append(f"⚠️ {sym}: Enough candle data nahi mila ({len(df)} candles).")
+            continue
+
+        ltp = float(df['Close'].iloc[-1])
+        high_curr = float(df['High'].iloc[-1])
+        low_curr = float(df['Low'].iloc[-1])
+
+        # 1. CHECK EXIT FOR OPEN TRADES (BUY & SELL)
+        sym_open = open_trades[open_trades['symbol'] == sym]
+        for _, trade in sym_open.iterrows():
+            side = str(trade['side']).upper()
+            exit_reason = None
+            exit_px = ltp
+
+            if side == "SELL":
+                if high_curr >= trade['sl_price']:
+                    exit_reason = "SL HIT"
+                    exit_px = trade['sl_price']
+                elif low_curr <= trade['tp_price']:
+                    exit_reason = "TARGET HIT"
+                    exit_px = trade['tp_price']
+            else:  # BUY
+                if low_curr <= trade['sl_price']:
+                    exit_reason = "SL HIT"
+                    exit_px = trade['sl_price']
+                elif high_curr >= trade['tp_price']:
+                    exit_reason = "TARGET HIT"
+                    exit_px = trade['tp_price']
+
+            if exit_reason:
+                pnl = calc_pnl(side, trade['entry_price'], exit_px, trade['qty'])
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute(
+                    "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=?",
+                    (exit_px, pnl, now_str, trade['id']),
+                )
+                conn.commit()
+                logs.append(f"🔴 EXIT ({side} {exit_reason}): {sym} @ ₹{exit_px:.2f} | P&L: ₹{pnl}")
+
+        # 2. CHECK ENTRY FOR EACH ACTIVE STRATEGY (BUY OR SELL)
+        for _, strat in strategies.iterrows():
+            already_open = not open_trades[
+                (open_trades['symbol'] == sym) & (open_trades['strategy_name'] == strat['name'])
+            ].empty
+            if already_open:
+                logs.append(f"⏳ {sym} ({strat['name']}): Already ek position OPEN hai.")
+                continue
+
+            signal_side, debug_info = check_strategy_signal(df, strat)
+            if signal_side == "BUY":
+                sl_px = round(ltp * (1 - strat['sl_pct'] / 100), 2)
+                tp_px = round(ltp * (1 + strat['tp_pct'] / 100), 2)
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute(
+                    '''INSERT INTO trades (symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
+                       VALUES (?,?,?,?,?,?,?,?,?)''',
+                    (sym, strat['name'], "BUY", int(strat['qty']), ltp, sl_px, tp_px, "OPEN", now_str),
+                )
+                conn.commit()
+                logs.append(f"🟢 AUTO BUY: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
+            elif signal_side == "SELL":
+                sl_px = round(ltp * (1 + strat['sl_pct'] / 100), 2)
+                tp_px = round(ltp * (1 - strat['tp_pct'] / 100), 2)
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute(
+                    '''INSERT INTO trades (symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
+                       VALUES (?,?,?,?,?,?,?,?,?)''',
+                    (sym, strat['name'], "SELL", int(strat['qty']), ltp, sl_px, tp_px, "OPEN", now_str),
+                )
+                conn.commit()
+                logs.append(f"🟠 AUTO SELL: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
+            else:
+                logs.append(f"⚪ SKIP: {sym} [{strat['name']} - {strat.get('strategy_type', 'EMA_TREND')}] -> {debug_info}")
+
+    return logs
+
+# --- TOP CONTROLS ---
+col1, col2, col3 = st.columns([2, 1, 1])
+with col1:
+    watchlist = st.multiselect(
+        "Active Watchlist Stocks",
+        ["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS"],
+        default=["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS"],
+    )
+    custom_raw = st.text_input(
+        "Add Custom Stock / Index",
+        placeholder="e.g. ^NSEI, ^NSEBANK, WIPRO.NS",
+        help="NSE stocks ke liye .NS aur indices ke liye ^ prefix use karein.",
+    )
+    custom_symbols = [
+        sym.strip().upper()
+        for sym in custom_raw.split(",")
+        if sym.strip()
+    ]
+    watchlist = list(dict.fromkeys(list(watchlist) + custom_symbols))
+with col2:
+    timeframe = st.selectbox("Candle Timeframe", ["1m", "5m", "15m", "30m", "1h", "1d"], index=1)
+with col3:
+    st.write("")
+    auto_run = st.toggle("🔄 Auto-Run Loop (60s)", value=False)
+
+# --- NON-BLOCKING AUTO-RUN WORKER ---
+@st.fragment(run_every=60)
+def auto_scan_worker():
+    if auto_run:
+        st.session_state.last_scan_logs = run_algo_engine(watchlist, timeframe)
+        st.session_state.last_scan_time = datetime.now().strftime("%H:%M:%S")
+        st.rerun()
+
+auto_scan_worker()
+
+# --- MANUAL SCAN TRIGGER ---
+btn_col1, btn_col2 = st.columns([1, 3])
+with btn_col1:
+    scan_clicked = st.button("▶ Run Algo Scan Now")
+with btn_col2:
+    if st.session_state.last_scan_time:
+        status_badge = "🟢 Auto-Loop ON (60s)" if auto_run else "⏸️ Auto-Loop OFF"
+        st.caption(f"🕒 Last Scan: **{st.session_state.last_scan_time}** | {status_badge}")
+
+if scan_clicked:
+    with st.spinner("Scanning live market data & checking strategy signals..."):
+        st.session_state.last_scan_logs = run_algo_engine(watchlist, timeframe)
+        st.session_state.last_scan_time = datetime.now().strftime("%H:%M:%S")
+        st.rerun()
+
+# --- PORTFOLIO METRICS (WITH LIVE UNREALIZED P&L) ---
+all_trades = pd.read_sql_query("SELECT * FROM trades", conn)
+closed_df = all_trades[all_trades['status'] == 'CLOSED']
+open_df = all_trades[all_trades['status'] == 'OPEN'].copy()
+realized_pnl = closed_df['pnl'].sum() if not closed_df.empty else 0.0
+
+unrealized_pnl = 0.0
+if not open_df.empty:
+    ltp_list = []
+    upnl_list = []
+    for _, r in open_df.iterrows():
+        df_live = fetch_candles(r['symbol'], timeframe)
+        curr_ltp = float(df_live['Close'].iloc[-1]) if not df_live.empty else float(r['entry_price'])
+        trade_upnl = calc_pnl(r['side'], r['entry_price'], curr_ltp, r['qty'])
+        ltp_list.append(round(curr_ltp, 2))
+        upnl_list.append(trade_upnl)
+    open_df["Live LTP"] = ltp_list
+    open_df["Unrealized P&L"] = upnl_list
+    unrealized_pnl = sum(upnl_list)
+
+net_pnl = realized_pnl + unrealized_pnl
+
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Virtual Capital", f"₹{100000 + net_pnl:,.2f}", f"₹{net_pnl:,.2f}")
+m2.metric("Realized P&L", f"₹{realized_pnl:,.2f}")
+m3.metric("Unrealized P&L", f"₹{unrealized_pnl:,.2f}")
+m4.metric("Open Positions", len(open_df))
+m5.metric("Closed Trades", len(closed_df))
+
+# --- EXTENDED ANALYTICS (WIN RATE & PROFIT FACTOR) ---
+total_closed = len(closed_df)
+winning_trades = closed_df[closed_df["pnl"] > 0] if total_closed > 0 else pd.DataFrame()
+losing_trades = closed_df[closed_df["pnl"] < 0] if total_closed > 0 else pd.DataFrame()
+
+win_rate = (len(winning_trades) / total_closed * 100) if total_closed > 0 else 0.0
+gross_profit = winning_trades["pnl"].sum() if not winning_trades.empty else 0.0
+gross_loss = abs(losing_trades["pnl"].sum()) if not losing_trades.empty else 0.0
+profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (float("inf") if gross_profit > 0 else 0.0)
+pf_display = f"{profit_factor:.2f}" if profit_factor != float("inf") else "∞"
+
+a_col1, a_col2, a_col3 = st.columns(3)
+a_col1.metric("Win Rate", f"{win_rate:.1f}%", f"{len(winning_trades)}W / {len(losing_trades)}L")
+a_col2.metric("Profit Factor", pf_display)
+a_col3.metric("Gross Profit / Loss", f"₹{gross_profit:,.0f} / ₹{gross_loss:,.0f}")
+
+# --- DISPLAY LATEST SCAN LOGS ---
+if st.session_state.last_scan_logs:
+    with st.expander("📋 Latest Scan Logs (Live Engine Output)", expanded=True):
+        for lg in st.session_state.last_scan_logs:
+            st.caption(lg)
+
+# --- LIVE CANDLESTICK & EMA CHART ---
+if watchlist:
+    chart_sym = st.selectbox("🕯️ Chart Symbol", watchlist, key="main_chart_sym")
+    df_chart = fetch_candles(chart_sym, timeframe)
+    if not df_chart.empty and len(df_chart) >= 21:
+        plot_df = df_chart.copy()
+        plot_df["EMA_9"] = plot_df["Close"].ewm(span=9, adjust=False).mean()
+        plot_df["EMA_21"] = plot_df["Close"].ewm(span=21, adjust=False).mean()
+
+        x_col = "Datetime" if "Datetime" in plot_df.columns else ("Date" if "Date" in plot_df.columns else None)
+        x_vals = plot_df[x_col].tail(80) if x_col else plot_df.tail(80).index
+        sub_df = plot_df.tail(80)
+
+        fig = go.Figure()
+        fig.add_trace(
+            go.Candlestick(
+                x=x_vals,
+                open=sub_df["Open"],
+                high=sub_df["High"],
+                low=sub_df["Low"],
+                close=sub_df["Close"],
+                name="Candles",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=x_vals,
+                y=sub_df["EMA_9"],
+                mode="lines",
+                name="EMA_9",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=x_vals,
+                y=sub_df["EMA_21"],
+                mode="lines",
+                name="EMA_21",
+            )
+        )
+        fig.update_layout(
+            height=420,
+            xaxis_rangeslider_visible=False,
+            template="plotly_dark" if st.session_state.dark_mode else "plotly_white",
+            margin=dict(l=10, r=10, t=30, b=10),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+tab1, tab2, tab3 = st.tabs(["📂 Open Positions", "🧠 Strategy Vault", "📜 Trade History"])
+
+with tab1:
+    if open_df.empty:
+        st.info("Abhi koi open trade nahi hai. Engine signal milte hi auto-entry lega.")
+    else:
+        st.dataframe(open_df, use_container_width=True)
+        exit_id = st.number_input("Manual Square-Off Trade ID", min_value=1, step=1)
+        if st.button("Force Close Trade"):
+            row = open_df[open_df['id'] == exit_id]
+            if not row.empty:
+                sym = row.iloc[0]['symbol']
+                df_tmp = fetch_candles(sym, timeframe)
+                curr_px = float(df_tmp['Close'].iloc[-1])
+                pnl = calc_pnl(row.iloc[0]['side'], row.iloc[0]['entry_price'], curr_px, row.iloc[0]['qty'])
+                c.execute(
+                    "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=?",
+                    (curr_px, pnl, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), exit_id),
+                )
+                conn.commit()
+                st.rerun()
+
+with tab2:
+    st.subheader("Saved Strategies")
+    strat_df = pd.read_sql_query("SELECT * FROM strategies", conn)
+    st.dataframe(strat_df, use_container_width=True)
+
+    # Quick Manage Existing Strategies
+    if not strat_df.empty:
+        m_col1, m_col2, m_col3 = st.columns([2, 2, 1])
+        sel_strat = m_col1.selectbox("Select Strategy to Update/Delete", strat_df["name"].tolist())
+        new_mode = m_col2.selectbox("Change Mode", ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL"], key="upd_mode")
+        if m_col2.button("Update Mode"):
+            c.execute("UPDATE strategies SET strategy_type=? WHERE name=?", (new_mode, sel_strat))
+            conn.commit()
+            st.success(f"Updated '{sel_strat}' to {new_mode}!")
+            st.rerun()
+        if m_col3.button("Delete Strategy"):
+            c.execute("DELETE FROM strategies WHERE name=?", (sel_strat,))
+            conn.commit()
+            st.warning(f"Deleted '{sel_strat}'!")
+            st.rerun()
+
+    with st.form("new_strat_form"):
+        st.write("➕ Add New Strategy to Vault")
+        c1, c2, c3, c4 = st.columns(4)
+        s_name = c1.text_input("Strategy Name", "EMA_5_13_Trend")
+        s_type = c2.selectbox("Strategy Type", ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL"])
+        f_ema = c3.number_input("Fast EMA", 2, 100, 5)
+        s_ema = c4.number_input("Slow EMA", 5, 200, 13)
+
+        c5, c6, c7, c8, c9 = st.columns(5)
+        qty = c5.number_input("Quantity", 1, 1000, 10)
+        use_rsi = c6.checkbox("Use RSI Filter", False)
+        rsi_min = c7.number_input("Min RSI", 10, 90, 50)
+        sl_pct = c8.number_input("Stop-Loss (%)", 0.1, 10.0, 0.5)
+        tp_pct = c9.number_input("Target (%)", 0.1, 20.0, 1.5)
+
+        if st.form_submit_button("Save Strategy"):
+            try:
+                c.execute(
+                    "INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,1,?)",
+                    (s_name, f_ema, s_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
+                )
+                conn.commit()
+                st.success(f"Strategy '{s_name}' ({s_type}) saved!")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Error: {e}")
+
+with tab3:
+    if closed_df.empty:
+        st.info("Abhi tak koi trade close nahi hua hai.")
+    else:
+        st.dataframe(closed_df, use_container_width=True)    
