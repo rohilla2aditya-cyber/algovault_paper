@@ -128,6 +128,11 @@ def compute_rsi(series, period=14):
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
+def calc_pnl(side, entry_px, exit_px, qty):
+    if str(side).upper() == "SELL":
+        return round((float(entry_px) - float(exit_px)) * int(qty), 2)
+    return round((float(exit_px) - float(entry_px)) * int(qty), 2)
+
 def fetch_candles(symbol, interval="5m"):
     if interval == "1m":
         period = "5d"
@@ -159,18 +164,34 @@ def check_strategy_signal(df, strat):
     prev_rsi, curr_rsi = float(df["rsi"].iloc[-3]), float(df["rsi"].iloc[-2])
     curr_close = float(df["Close"].iloc[-2])
 
-    rsi_ok = (curr_rsi >= strat["rsi_min"]) if int(strat["use_rsi"]) == 1 else True
+    rsi_min = float(strat["rsi_min"])
+    rsi_max_short = 100.0 - rsi_min  # Mirror threshold for short setups (e.g., 55 -> max RSI 45)
 
+    use_rsi = int(strat["use_rsi"]) == 1
+    buy_rsi_ok = (curr_rsi >= rsi_min) if use_rsi else True
+    sell_rsi_ok = (curr_rsi <= rsi_max_short) if use_rsi else True
+
+    signal_side = None
     if stype == "RSI_REVERSAL":
-        triggered = (prev_rsi < strat["rsi_min"]) and (curr_rsi >= strat["rsi_min"])
+        if (prev_rsi < rsi_min) and (curr_rsi >= rsi_min):
+            signal_side = "BUY"
+        elif (prev_rsi > rsi_max_short) and (curr_rsi <= rsi_max_short):
+            signal_side = "SELL"
     elif stype == "EMA_TREND":
-        triggered = (curr_close > curr_fast) and (curr_fast > curr_slow) and rsi_ok
-    else:
-        crossover = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
-        triggered = crossover and rsi_ok
+        if (curr_close > curr_fast) and (curr_fast > curr_slow) and buy_rsi_ok:
+            signal_side = "BUY"
+        elif (curr_close < curr_fast) and (curr_fast < curr_slow) and sell_rsi_ok:
+            signal_side = "SELL"
+    else:  # EMA_CROSSOVER
+        bull_cross = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
+        bear_cross = (prev_fast >= prev_slow) and (curr_fast < curr_slow)
+        if bull_cross and buy_rsi_ok:
+            signal_side = "BUY"
+        elif bear_cross and sell_rsi_ok:
+            signal_side = "SELL"
 
     debug_info = f"Close: {curr_close:.2f} | Fast EMA: {curr_fast:.2f} | Slow EMA: {curr_slow:.2f} | RSI: {curr_rsi:.1f}"
-    return triggered, debug_info
+    return signal_side, debug_info
 
 def run_algo_engine(watchlist, interval):
     strategies = pd.read_sql_query("SELECT * FROM strategies WHERE active=1", conn)
@@ -191,30 +212,39 @@ def run_algo_engine(watchlist, interval):
         high_curr = float(df['High'].iloc[-1])
         low_curr = float(df['Low'].iloc[-1])
 
-        # 1. CHECK EXIT FOR OPEN TRADES
+        # 1. CHECK EXIT FOR OPEN TRADES (BUY & SELL)
         sym_open = open_trades[open_trades['symbol'] == sym]
         for _, trade in sym_open.iterrows():
+            side = str(trade['side']).upper()
             exit_reason = None
             exit_px = ltp
 
-            if low_curr <= trade['sl_price']:
-                exit_reason = "SL HIT"
-                exit_px = trade['sl_price']
-            elif high_curr >= trade['tp_price']:
-                exit_reason = "TARGET HIT"
-                exit_px = trade['tp_price']
+            if side == "SELL":
+                if high_curr >= trade['sl_price']:
+                    exit_reason = "SL HIT"
+                    exit_px = trade['sl_price']
+                elif low_curr <= trade['tp_price']:
+                    exit_reason = "TARGET HIT"
+                    exit_px = trade['tp_price']
+            else:  # BUY
+                if low_curr <= trade['sl_price']:
+                    exit_reason = "SL HIT"
+                    exit_px = trade['sl_price']
+                elif high_curr >= trade['tp_price']:
+                    exit_reason = "TARGET HIT"
+                    exit_px = trade['tp_price']
 
             if exit_reason:
-                pnl = round((exit_px - trade['entry_price']) * trade['qty'], 2)
+                pnl = calc_pnl(side, trade['entry_price'], exit_px, trade['qty'])
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 c.execute(
                     "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=?",
                     (exit_px, pnl, now_str, trade['id']),
                 )
                 conn.commit()
-                logs.append(f"🔴 EXIT ({exit_reason}): {sym} @ ₹{exit_px:.2f} | P&L: ₹{pnl}")
+                logs.append(f"🔴 EXIT ({side} {exit_reason}): {sym} @ ₹{exit_px:.2f} | P&L: ₹{pnl}")
 
-        # 2. CHECK ENTRY FOR EACH ACTIVE STRATEGY
+        # 2. CHECK ENTRY FOR EACH ACTIVE STRATEGY (BUY OR SELL)
         for _, strat in strategies.iterrows():
             already_open = not open_trades[
                 (open_trades['symbol'] == sym) & (open_trades['strategy_name'] == strat['name'])
@@ -223,8 +253,8 @@ def run_algo_engine(watchlist, interval):
                 logs.append(f"⏳ {sym} ({strat['name']}): Already ek position OPEN hai.")
                 continue
 
-            triggered, debug_info = check_strategy_signal(df, strat)
-            if triggered:
+            signal_side, debug_info = check_strategy_signal(df, strat)
+            if signal_side == "BUY":
                 sl_px = round(ltp * (1 - strat['sl_pct'] / 100), 2)
                 tp_px = round(ltp * (1 + strat['tp_pct'] / 100), 2)
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -235,6 +265,17 @@ def run_algo_engine(watchlist, interval):
                 )
                 conn.commit()
                 logs.append(f"🟢 AUTO BUY: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
+            elif signal_side == "SELL":
+                sl_px = round(ltp * (1 + strat['sl_pct'] / 100), 2)
+                tp_px = round(ltp * (1 - strat['tp_pct'] / 100), 2)
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute(
+                    '''INSERT INTO trades (symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
+                       VALUES (?,?,?,?,?,?,?,?,?)''',
+                    (sym, strat['name'], "SELL", int(strat['qty']), ltp, sl_px, tp_px, "OPEN", now_str),
+                )
+                conn.commit()
+                logs.append(f"🟠 AUTO SELL: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
             else:
                 logs.append(f"⚪ SKIP: {sym} [{strat['name']} - {strat.get('strategy_type', 'EMA_TREND')}] -> {debug_info}")
 
@@ -273,7 +314,6 @@ if scan_clicked or auto_run:
         if scan_clicked:
             st.rerun()
 
-# --- PORTFOLIO METRICS ---
 # --- PORTFOLIO METRICS (WITH LIVE UNREALIZED P&L) ---
 all_trades = pd.read_sql_query("SELECT * FROM trades", conn)
 closed_df = all_trades[all_trades['status'] == 'CLOSED']
@@ -287,7 +327,7 @@ if not open_df.empty:
     for _, r in open_df.iterrows():
         df_live = fetch_candles(r['symbol'], timeframe)
         curr_ltp = float(df_live['Close'].iloc[-1]) if not df_live.empty else float(r['entry_price'])
-        trade_upnl = round((curr_ltp - float(r['entry_price'])) * int(r['qty']), 2)
+        trade_upnl = calc_pnl(r['side'], r['entry_price'], curr_ltp, r['qty'])
         ltp_list.append(round(curr_ltp, 2))
         upnl_list.append(trade_upnl)
     open_df["Live LTP"] = ltp_list
@@ -387,7 +427,7 @@ with tab1:
                 sym = row.iloc[0]['symbol']
                 df_tmp = fetch_candles(sym, timeframe)
                 curr_px = float(df_tmp['Close'].iloc[-1])
-                pnl = round((curr_px - row.iloc[0]['entry_price']) * row.iloc[0]['qty'], 2)
+                pnl = calc_pnl(row.iloc[0]['side'], row.iloc[0]['entry_price'], curr_px, row.iloc[0]['qty'])
                 c.execute(
                     "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=?",
                     (curr_px, pnl, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), exit_id),
@@ -446,9 +486,3 @@ with tab2:
 with tab3:
     if closed_df.empty:
         st.info("Abhi tak koi trade close nahi hua hai.")
-    else:
-        st.dataframe(closed_df, use_container_width=True)
-
-if auto_run:
-    time.sleep(60)
-    st.rerun()
