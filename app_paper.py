@@ -17,6 +17,8 @@ if "last_scan_logs" not in st.session_state:
 if "last_scan_time" not in st.session_state:
     st.session_state.last_scan_time = None
 
+STRATEGY_MODES = ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL", "EMA_200_PULLBACK"]
+
 # Top Header & Theme Toggle
 head_col1, head_col2 = st.columns([5, 1])
 with head_col1:
@@ -82,6 +84,7 @@ c.execute('''CREATE TABLE IF NOT EXISTS strategies (
     name TEXT UNIQUE,
     fast_ema INTEGER,
     slow_ema INTEGER,
+    trend_ema INTEGER DEFAULT 200,
     use_rsi INTEGER,
     rsi_min INTEGER,
     sl_pct REAL,
@@ -112,12 +115,15 @@ cols = [row[1] for row in c.execute("PRAGMA table_info(strategies)").fetchall()]
 if "strategy_type" not in cols:
     c.execute("ALTER TABLE strategies ADD COLUMN strategy_type TEXT DEFAULT 'EMA_TREND'")
     conn.commit()
+if "trend_ema" not in cols:
+    c.execute("ALTER TABLE strategies ADD COLUMN trend_ema INTEGER DEFAULT 200")
+    conn.commit()
 
 c.execute("SELECT COUNT(*) FROM strategies")
 if c.fetchone()[0] == 0:
     c.execute(
-        "INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        ("EMA_9_21_Trend", 9, 21, 1, 55, 0.5, 1.5, 10, 1, "EMA_TREND"),
+        "INSERT INTO strategies (name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("EMA_9_21_Trend", 9, 21, 200, 1, 55, 0.5, 1.5, 10, 1, "EMA_TREND"),
     )
     conn.commit()
 
@@ -154,15 +160,20 @@ def fetch_candles(symbol, interval="5m"):
 
 def check_strategy_signal(df, strat):
     stype = strat.get("strategy_type") or "EMA_TREND"
+    trend_period = int(strat.get("trend_ema") or 200)
+
     df = df.copy()
     df["fast"] = df["Close"].ewm(span=int(strat["fast_ema"]), adjust=False).mean()
     df["slow"] = df["Close"].ewm(span=int(strat["slow_ema"]), adjust=False).mean()
+    df["trend"] = df["Close"].ewm(span=trend_period, adjust=False).mean()
     df["rsi"] = compute_rsi(df["Close"])
 
     # Closed candles (-2 = last completed candle, -3 = previous completed candle)
     prev_fast, curr_fast = float(df["fast"].iloc[-3]), float(df["fast"].iloc[-2])
     prev_slow, curr_slow = float(df["slow"].iloc[-3]), float(df["slow"].iloc[-2])
+    curr_trend = float(df["trend"].iloc[-2])
     prev_rsi, curr_rsi = float(df["rsi"].iloc[-3]), float(df["rsi"].iloc[-2])
+    curr_open = float(df["Open"].iloc[-2])
     curr_close = float(df["Close"].iloc[-2])
 
     rsi_min = float(strat["rsi_min"])
@@ -183,6 +194,20 @@ def check_strategy_signal(df, strat):
             signal_side = "BUY"
         elif (curr_close < curr_fast) and (curr_fast < curr_slow) and sell_rsi_ok:
             signal_side = "SELL"
+    elif stype == "EMA_200_PULLBACK":
+        if len(df) >= max(trend_period, 15):
+            recent = df.iloc[-12:-2]
+            away_pct = 0.005  # Price pichli candles me EMA_trend se kam se kam 0.5% door tha
+            near_pct = 0.002  # Ab pullback leke 0.2% ke zone me aaya hai
+
+            was_far_above = ((recent["High"] - recent["trend"]) / recent["trend"]).max() > away_pct
+            was_far_below = ((recent["trend"] - recent["Low"]) / recent["trend"]).max() > away_pct
+            dist_pct = abs(curr_close - curr_trend) / curr_trend
+
+            if was_far_above and (dist_pct <= near_pct) and (curr_close >= curr_trend) and (curr_close > curr_open) and buy_rsi_ok:
+                signal_side = "BUY"
+            elif was_far_below and (dist_pct <= near_pct) and (curr_close <= curr_trend) and (curr_close < curr_open) and sell_rsi_ok:
+                signal_side = "SELL"
     else:  # EMA_CROSSOVER
         bull_cross = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
         bear_cross = (prev_fast >= prev_slow) and (curr_fast < curr_slow)
@@ -191,7 +216,10 @@ def check_strategy_signal(df, strat):
         elif bear_cross and sell_rsi_ok:
             signal_side = "SELL"
 
-    debug_info = f"Close: {curr_close:.2f} | Fast EMA: {curr_fast:.2f} | Slow EMA: {curr_slow:.2f} | RSI: {curr_rsi:.1f}"
+    debug_info = (
+        f"Close: {curr_close:.2f} | Fast: {curr_fast:.2f} | Slow: {curr_slow:.2f} | "
+        f"EMA_{trend_period}: {curr_trend:.2f} | RSI: {curr_rsi:.1f}"
+    )
     return signal_side, debug_info
 
 def run_algo_engine(watchlist, interval):
@@ -391,6 +419,7 @@ if watchlist:
         plot_df = df_chart.copy()
         plot_df["EMA_9"] = plot_df["Close"].ewm(span=9, adjust=False).mean()
         plot_df["EMA_21"] = plot_df["Close"].ewm(span=21, adjust=False).mean()
+        plot_df["EMA_200"] = plot_df["Close"].ewm(span=200, adjust=False).mean()
 
         x_col = "Datetime" if "Datetime" in plot_df.columns else ("Date" if "Date" in plot_df.columns else None)
         x_vals = plot_df[x_col].tail(80) if x_col else plot_df.tail(80).index
@@ -407,20 +436,15 @@ if watchlist:
                 name="Candles",
             )
         )
+        fig.add_trace(go.Scatter(x=x_vals, y=sub_df["EMA_9"], mode="lines", name="EMA_9"))
+        fig.add_trace(go.Scatter(x=x_vals, y=sub_df["EMA_21"], mode="lines", name="EMA_21"))
         fig.add_trace(
             go.Scatter(
                 x=x_vals,
-                y=sub_df["EMA_9"],
+                y=sub_df["EMA_200"],
                 mode="lines",
-                name="EMA_9",
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=x_vals,
-                y=sub_df["EMA_21"],
-                mode="lines",
-                name="EMA_21",
+                name="EMA_200",
+                line=dict(color="orange", width=2),
             )
         )
         fig.update_layout(
@@ -435,7 +459,7 @@ tab1, tab2, tab3 = st.tabs(["📂 Open Positions", "🧠 Strategy Vault", "📜 
 
 with tab1:
     if open_df.empty:
-        st.info("Abhi koi open trade nahi hai. Engine signal milte hi auto-entry lega.")
+        st.info("there are no open trades right now. The engine will automatically enter a position as soon as it receives a signal.")
     else:
         st.dataframe(open_df, use_container_width=True)
         exit_id = st.number_input("Manual Square-Off Trade ID", min_value=1, step=1)
@@ -462,7 +486,9 @@ with tab2:
     if not strat_df.empty:
         m_col1, m_col2, m_col3 = st.columns([2, 2, 1])
         sel_strat = m_col1.selectbox("Select Strategy to Update/Delete", strat_df["name"].tolist())
-        new_mode = m_col2.selectbox("Change Mode", ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL"], key="upd_mode")
+        current_mode = strat_df.loc[strat_df["name"] == sel_strat, "strategy_type"].iloc[0]
+        default_idx = STRATEGY_MODES.index(current_mode) if current_mode in STRATEGY_MODES else 0
+        new_mode = m_col2.selectbox("Change Mode", STRATEGY_MODES, index=default_idx, key="upd_mode")
         if m_col2.button("Update Mode"):
             c.execute("UPDATE strategies SET strategy_type=? WHERE name=?", (new_mode, sel_strat))
             conn.commit()
@@ -476,24 +502,25 @@ with tab2:
 
     with st.form("new_strat_form"):
         st.write("➕ Add New Strategy to Vault")
-        c1, c2, c3, c4 = st.columns(4)
-        s_name = c1.text_input("Strategy Name", "EMA_5_13_Trend")
-        s_type = c2.selectbox("Strategy Type", ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL"])
-        f_ema = c3.number_input("Fast EMA", 2, 100, 5)
-        s_ema = c4.number_input("Slow EMA", 5, 200, 13)
+        c1, c2, c3, c4, c5 = st.columns(5)
+        s_name = c1.text_input("Strategy Name", "EMA_200_Pullback")
+        s_type = c2.selectbox("Strategy Type", STRATEGY_MODES, index=3)
+        f_ema = c3.number_input("Fast EMA", 2, 100, 9)
+        s_ema = c4.number_input("Slow EMA", 5, 200, 21)
+        t_ema = c5.number_input("3rd EMA (Trend)", 20, 500, 200)
 
-        c5, c6, c7, c8, c9 = st.columns(5)
-        qty = c5.number_input("Quantity", 1, 1000, 10)
-        use_rsi = c6.checkbox("Use RSI Filter", False)
-        rsi_min = c7.number_input("Min RSI", 10, 90, 50)
-        sl_pct = c8.number_input("Stop-Loss (%)", 0.1, 10.0, 0.5)
-        tp_pct = c9.number_input("Target (%)", 0.1, 20.0, 1.5)
+        c6, c7, c8, c9, c10 = st.columns(5)
+        qty = c6.number_input("Quantity", 1, 1000, 10)
+        use_rsi = c7.checkbox("Use RSI Filter", False)
+        rsi_min = c8.number_input("Min RSI", 10, 90, 50)
+        sl_pct = c9.number_input("Stop-Loss (%)", 0.1, 10.0, 0.5)
+        tp_pct = c10.number_input("Target (%)", 0.1, 20.0, 1.5)
 
         if st.form_submit_button("Save Strategy"):
             try:
                 c.execute(
-                    "INSERT INTO strategies (name, fast_ema, slow_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,1,?)",
-                    (s_name, f_ema, s_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
+                    "INSERT INTO strategies (name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,1,?)",
+                    (s_name, f_ema, s_ema, t_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
                 )
                 conn.commit()
                 st.success(f"Strategy '{s_name}' ({s_type}) saved!")
@@ -503,6 +530,6 @@ with tab2:
 
 with tab3:
     if closed_df.empty:
-        st.info("Abhi tak koi trade close nahi hua hai.")
+        st.info("currently any trade not closed .")
     else:
-        st.dataframe(closed_df, use_container_width=True)    
+        st.dataframe(closed_df, use_container_width=True)
