@@ -477,7 +477,12 @@ if watchlist:
         plot_df["EMA_21"] = plot_df["Close"].ewm(span=21, adjust=False).mean()
         plot_df["EMA_200"] = plot_df["Close"].ewm(span=200, adjust=False).mean()
 
-        x_col = "Datetime" if "Datetime" in plot_df.columns else ("Date" in plot_df.columns else None)
+        if "Datetime" in plot_df.columns:
+            x_col = "Datetime"
+        elif "Date" in plot_df.columns:
+            x_col = "Date"
+        else:
+            x_col = None
         x_vals = plot_df[x_col].tail(80) if x_col else plot_df.tail(80).index
         sub_df = plot_df.tail(80)
 
