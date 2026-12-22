@@ -18,6 +18,15 @@ if "last_scan_time" not in st.session_state:
     st.session_state.last_scan_time = None
 
 STRATEGY_MODES = ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL", "EMA_200_PULLBACK"]
+DEFAULT_WATCHLIST = [
+    "HDFCBANK.NS",
+    "RELIANCE.NS",
+    "TCS.NS",
+    "INFY.NS",
+    "ICICIBANK.NS",
+    "SBIN.NS",
+    "TATAMOTORS.NS",
+]
 
 # Top Header & Theme Toggle
 head_col1, head_col2 = st.columns([5, 1])
@@ -109,6 +118,12 @@ c.execute('''CREATE TABLE IF NOT EXISTS trades (
     entry_time TEXT,
     exit_time TEXT
 )''')
+
+c.execute('''CREATE TABLE IF NOT EXISTS watchlist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT UNIQUE,
+    active INTEGER DEFAULT 1
+)''')
 conn.commit()
 
 cols = [row[1] for row in c.execute("PRAGMA table_info(strategies)").fetchall()]
@@ -127,6 +142,12 @@ if c.fetchone()[0] == 0:
     )
     conn.commit()
 
+c.execute("SELECT COUNT(*) FROM watchlist")
+if c.fetchone()[0] == 0:
+    for sym in DEFAULT_WATCHLIST:
+        c.execute("INSERT OR IGNORE INTO watchlist (symbol, active) VALUES (?, 1)", (sym,))
+    conn.commit()
+
 # --- HELPER FUNCTIONS ---
 def compute_rsi(series, period=14):
     delta = series.diff()
@@ -139,6 +160,18 @@ def calc_pnl(side, entry_px, exit_px, qty):
     if str(side).upper() == "SELL":
         return round((float(entry_px) - float(exit_px)) * int(qty), 2)
     return round((float(exit_px) - float(entry_px)) * int(qty), 2)
+
+def add_watchlist_symbols(raw_text: str):
+    parts = [x.strip().upper() for x in raw_text.split(",")]
+    added = []
+    for sym in parts:
+        if not sym:
+            continue
+        c.execute("INSERT OR IGNORE INTO watchlist (symbol, active) VALUES (?, 1)", (sym,))
+        c.execute("UPDATE watchlist SET active=1 WHERE symbol=?", (sym,))
+        added.append(sym)
+    conn.commit()
+    return added
 
 def fetch_candles(symbol, interval="5m"):
     if interval == "1m":
@@ -230,6 +263,9 @@ def run_algo_engine(watchlist, interval):
     if strategies.empty:
         logs.append("⚠️ Koi bhi active strategy nahi hai! Strategy Vault mein jaakar strategy add karein.")
         return logs
+    if not watchlist:
+        logs.append("⚠️ Watchlist khali hai! Kam se kam 1 stock ya index select/add karein.")
+        return logs
 
     for sym in watchlist:
         df = fetch_candles(sym, interval)
@@ -310,25 +346,45 @@ def run_algo_engine(watchlist, interval):
 
     return logs
 
-# --- TOP CONTROLS ---
+# --- TOP CONTROLS (PERSISTENT WATCHLIST) ---
+wl_df = pd.read_sql_query("SELECT * FROM watchlist ORDER BY symbol", conn)
+saved_symbols = wl_df["symbol"].tolist()
+default_active = wl_df[wl_df["active"] == 1]["symbol"].tolist()
+
 col1, col2, col3 = st.columns([2, 1, 1])
 with col1:
     watchlist = st.multiselect(
-        "Active Watchlist Stocks",
-        ["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS"],
-        default=["HDFCBANK.NS", "RELIANCE.NS", "TCS.NS"],
+        "Active Watchlist Stocks / Indices",
+        options=saved_symbols,
+        default=default_active,
     )
-    custom_raw = st.text_input(
-        "Add Custom Stock / Index",
-        placeholder="e.g. ^NSEI, ^NSEBANK, WIPRO.NS",
-        help="NSE stocks ke liye .NS aur indices ke liye ^ prefix use karein.",
-    )
-    custom_symbols = [
-        sym.strip().upper()
-        for sym in custom_raw.split(",")
-        if sym.strip()
-    ]
-    watchlist = list(dict.fromkeys(list(watchlist) + custom_symbols))
+    with st.form("add_watchlist_form", clear_on_submit=True):
+        add_c1, add_c2 = st.columns([3, 1])
+        new_sym_raw = add_c1.text_input(
+            "Add Stock / Index Anytime (Saved in DB)",
+            placeholder="e.g. ^NSEI, ^NSEBANK, WIPRO.NS, ADANIENT.NS",
+            help="Comma se multiple symbols bhi add kar sakte ho. NSE stocks ke liye .NS aur indices ke liye ^ prefix use karein.",
+        )
+        if add_c2.form_submit_button("➕ Add"):
+            added = add_watchlist_symbols(new_sym_raw)
+            if added:
+                st.success(f"Added to watchlist: {', '.join(added)}")
+                st.rerun()
+
+    with st.expander("⚙️ Manage Saved Watchlist (Remove / Reset)"):
+        if saved_symbols:
+            rem_sym = st.selectbox("Select Symbol to Remove", saved_symbols, key="rem_wl_sym")
+            if st.button("🗑️ Remove Symbol"):
+                c.execute("DELETE FROM watchlist WHERE symbol=?", (rem_sym,))
+                conn.commit()
+                st.warning(f"Removed {rem_sym}")
+                st.rerun()
+        if st.button("↺ Restore Default NSE Symbols"):
+            for sym in DEFAULT_WATCHLIST:
+                c.execute("INSERT OR IGNORE INTO watchlist (symbol, active) VALUES (?, 1)", (sym,))
+            conn.commit()
+            st.rerun()
+
 with col2:
     timeframe = st.selectbox("Candle Timeframe", ["1m", "5m", "15m", "30m", "1h", "1d"], index=1)
 with col3:
@@ -421,7 +477,7 @@ if watchlist:
         plot_df["EMA_21"] = plot_df["Close"].ewm(span=21, adjust=False).mean()
         plot_df["EMA_200"] = plot_df["Close"].ewm(span=200, adjust=False).mean()
 
-        x_col = "Datetime" if "Datetime" in plot_df.columns else ("Date" if "Date" in plot_df.columns else None)
+        x_col = "Datetime" if "Datetime" in plot_df.columns else ("Date" in plot_df.columns else None)
         x_vals = plot_df[x_col].tail(80) if x_col else plot_df.tail(80).index
         sub_df = plot_df.tail(80)
 
