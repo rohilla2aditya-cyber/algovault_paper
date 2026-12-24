@@ -161,6 +161,43 @@ def calc_pnl(side, entry_px, exit_px, qty):
         return round((float(entry_px) - float(exit_px)) * int(qty), 2)
     return round((float(exit_px) - float(entry_px)) * int(qty), 2)
 
+def get_strategy_pnl_stats(strategy_name: str, fallback_capital: float = 100000.0):
+    """Returns (total_closed_pnl, return_pct, closed_trade_count) for a strategy."""
+    row = c.execute(
+        """
+        SELECT
+            COALESCE(SUM(pnl), 0.0),
+            COALESCE(SUM(ABS(entry_price * qty)), 0.0),
+            COUNT(*)
+        FROM trades
+        WHERE strategy_name = ? AND status = 'CLOSED'
+        """,
+        (strategy_name,),
+    ).fetchone()
+    total_pnl = float(row[0] or 0.0)
+    turnover = float(row[1] or 0.0)
+    closed_count = int(row[2] or 0)
+    base_capital = turnover if turnover > 0 else fallback_capital
+    pnl_pct = (total_pnl / base_capital) * 100.0 if base_capital > 0 else 0.0
+    return round(total_pnl, 2), round(pnl_pct, 2), closed_count
+
+def rename_strategy(old_name: str, new_name: str):
+    """Renames a strategy and keeps closed/open trade history linked."""
+    clean_new = (new_name or "").strip()
+    if not clean_new:
+        return False, "Strategy name khali nahi ho sakta."
+    if clean_new == old_name:
+        return False, "Naya naam purane naam se alag hona chahiye."
+
+    exists = c.execute("SELECT 1 FROM strategies WHERE name = ?", (clean_new,)).fetchone()
+    if exists:
+        return False, f"'{clean_new}' naam ki strategy pehle se maujood hai."
+
+    c.execute("UPDATE strategies SET name = ? WHERE name = ?", (clean_new, old_name))
+    c.execute("UPDATE trades SET strategy_name = ? WHERE strategy_name = ?", (clean_new, old_name))
+    conn.commit()
+    return True, f"Renamed '{old_name}' → '{clean_new}' (history synced)."
+
 def add_watchlist_symbols(raw_text: str):
     parts = [x.strip().upper() for x in raw_text.split(",")]
     added = []
@@ -230,8 +267,8 @@ def check_strategy_signal(df, strat):
     elif stype == "EMA_200_PULLBACK":
         if len(df) >= max(trend_period, 15):
             recent = df.iloc[-12:-2]
-            away_pct = 0.005  # Price pichli candles me EMA_trend se kam se kam 0.5% door tha
-            near_pct = 0.002  # Ab pullback leke 0.2% ke zone me aaya hai
+            away_pct = 0.005
+            near_pct = 0.002
 
             was_far_above = ((recent["High"] - recent["trend"]) / recent["trend"]).max() > away_pct
             was_far_below = ((recent["trend"] - recent["Low"]) / recent["trend"]).max() > away_pct
@@ -539,27 +576,89 @@ with tab1:
                 st.rerun()
 
 with tab2:
-    st.subheader("Saved Strategies")
+    st.subheader("Saved Strategies (Closed P&L Badges)")
     strat_df = pd.read_sql_query("SELECT * FROM strategies", conn)
-    st.dataframe(strat_df, use_container_width=True)
 
-    # Quick Manage Existing Strategies
     if not strat_df.empty:
+        pnl_cols, pct_cols, cnt_cols = [], [], []
+        for _, srow in strat_df.iterrows():
+            s_pnl, s_pct, s_cnt = get_strategy_pnl_stats(srow["name"])
+            pnl_cols.append(s_pnl)
+            pct_cols.append(s_pct)
+            cnt_cols.append(s_cnt)
+
+            badge_color = "#16a34a" if s_pnl >= 0 else "#dc2626"
+            badge_bg = "rgba(22, 163, 74, 0.14)" if s_pnl >= 0 else "rgba(220, 38, 38, 0.14)"
+            sign = "+" if s_pnl > 0 else ""
+            active_tag = "ACTIVE" if int(srow.get("active", 1)) == 1 else "PAUSED"
+
+            st.markdown(
+                f"""
+                <div style="display:flex; justify-content:space-between; align-items:center;
+                            padding:10px 14px; margin-bottom:8px; border-radius:10px;
+                            border:1px solid rgba(148,163,184,0.28); background:rgba(15,23,42,0.35);">
+                    <div>
+                        <strong style="font-size:15px;">{srow['name']}</strong>
+                        <span style="margin-left:8px; font-size:12px; opacity:0.75;">
+                            [{srow.get('strategy_type', 'EMA_TREND')} · {active_tag} · {s_cnt} closed]
+                        </span>
+                    </div>
+                    <span style="color:{badge_color}; background:{badge_bg}; padding:4px 10px;
+                                border-radius:999px; font-weight:700; font-size:13px;">
+                        {sign}₹{s_pnl:,.2f} ({sign}{s_pct:.2f}%)
+                    </span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        strat_display_df = strat_df.copy()
+        strat_display_df["closed_pnl_inr"] = pnl_cols
+        strat_display_df["closed_return_pct"] = pct_cols
+        strat_display_df["closed_trades"] = cnt_cols
+        st.dataframe(strat_display_df, use_container_width=True)
+
+        # Manage / Rename / Update Mode / Delete
+        st.markdown("#### ✏️ Edit, Rename or Delete Strategy")
+        strat_names = strat_df["name"].tolist()
+        sel_strat = st.selectbox("Select Strategy to Update/Rename/Delete", strat_names, key="sel_strat_manage")
+
+        # Rename Row
+        r_col1, r_col2 = st.columns([3, 1])
+        new_strat_name = r_col1.text_input("New Strategy Name", value=sel_strat, key=f"rename_input_{sel_strat}")
+        with r_col2:
+            st.write("")
+            st.write("")
+            if st.button("✏️ Rename Strategy", use_container_width=True):
+                ok, msg = rename_strategy(sel_strat, new_strat_name)
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
         m_col1, m_col2, m_col3 = st.columns([2, 2, 1])
-        sel_strat = m_col1.selectbox("Select Strategy to Update/Delete", strat_df["name"].tolist())
         current_mode = strat_df.loc[strat_df["name"] == sel_strat, "strategy_type"].iloc[0]
         default_idx = STRATEGY_MODES.index(current_mode) if current_mode in STRATEGY_MODES else 0
-        new_mode = m_col2.selectbox("Change Mode", STRATEGY_MODES, index=default_idx, key="upd_mode")
-        if m_col2.button("Update Mode"):
-            c.execute("UPDATE strategies SET strategy_type=? WHERE name=?", (new_mode, sel_strat))
-            conn.commit()
-            st.success(f"Updated '{sel_strat}' to {new_mode}!")
-            st.rerun()
-        if m_col3.button("Delete Strategy"):
-            c.execute("DELETE FROM strategies WHERE name=?", (sel_strat,))
-            conn.commit()
-            st.warning(f"Deleted '{sel_strat}'!")
-            st.rerun()
+        new_mode = m_col1.selectbox("Change Mode", STRATEGY_MODES, index=default_idx, key="upd_mode")
+        with m_col2:
+            st.write("")
+            st.write("")
+            if st.button("Update Mode", use_container_width=True):
+                c.execute("UPDATE strategies SET strategy_type=? WHERE name=?", (new_mode, sel_strat))
+                conn.commit()
+                st.success(f"Updated '{sel_strat}' to {new_mode}!")
+                st.rerun()
+        with m_col3:
+            st.write("")
+            st.write("")
+            if st.button("🗑️ Delete Strategy", use_container_width=True):
+                c.execute("DELETE FROM strategies WHERE name=?", (sel_strat,))
+                conn.commit()
+                st.warning(f"Deleted '{sel_strat}'!")
+                st.rerun()
+    else:
+        st.info("No strategies saved yet.")
 
     with st.form("new_strat_form"):
         st.write("➕ Add New Strategy to Vault")
