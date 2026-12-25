@@ -247,57 +247,6 @@ with auth_tab2:
                 if exists:
                     st.error("Username or email already exists. Please log in instead.")
                 else:
-                    c.execute(
-                        "INSERT INTO users (username, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-                        (clean_user, clean_mail, hash_password(new_pw), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-                    )
-                    conn.commit()
-                    seed_new_user_data(clean_user)
-                    st.session_state.user_id = clean_user
-                    st.session_state.user_email = clean_mail
-                    st.session_state.just_registered_username = clean_user
-                    st.success("Account created! Loading AlgoVault...")
-                    st.rerun()
-        with st.expander("✏️ Rename Selected Strategy"):
-            new_s_name = st.text_input("New Strategy Name", value=selected_strat, key="rename_strat_input")
-            if st.button("Save New Name", key="rename_strat_btn"):
-                ok, msg = rename_strategy(selected_strat, new_s_name)
-                if ok:
-                    st.success(msg)
-                    st.rerun()
-                else:
-                    st.error(msg)
-
-    with st.form("new_strat_form"):
-        st.write("➕ Add New Strategy")
-        c1, c2, c3, c4, c5 = st.columns(5)
-        s_name = c1.text_input("Strategy Name", "Crypto_EMA_9_21")
-        s_type = c2.selectbox("Strategy Type", STRATEGY_MODES, index=0)
-        f_ema = c3.number_input("Fast EMA", 2, 100, 9)
-        s_ema = c4.number_input("Slow EMA", 5, 200, 21)
-        t_ema = c5.number_input("3rd EMA (Trend)", 20, 500, 200)
-        c6, c7, c8, c9, c10 = st.columns(5)
-        qty = c6.number_input("Quantity", 0.001, 1000.0, 1.0)
-        use_rsi = c7.checkbox("Use RSI Filter", False)
-        rsi_min = c8.number_input("Min RSI", 10, 90, 50)
-        sl_pct = c9.number_input("Stop-Loss (%)", 0.1, 20.0, 1.0)
-        tp_pct = c10.number_input("Target (%)", 0.1, 50.0, 2.5)
-        apply_immediately = st.checkbox("Apply & Run immediately after saving", value=True)
-        if st.form_submit_button("⚡ Save Strategy"):
-            clean_name = s_name.strip()
-            if not clean_name:
-                st.error("Strategy Name cannot be empty.")
-            else:
-                try:
-                    c.execute(
-                        """INSERT INTO strategies
-                           (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,1,?)""",
-                        (USER_ID, clean_name, f_ema, s_ema, t_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
-                    )
-                    conn.commit()
-                    if apply_immediately:
-                        apply_and_run_strategy(clean_name, watchlist, timeframe, exclusive=True)
                     st.success(f"Saved '{clean_name}'!")
                     st.rerun()
                 except sqlite3.IntegrityError:
