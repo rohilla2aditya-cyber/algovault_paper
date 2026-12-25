@@ -4,6 +4,9 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 from datetime import datetime
+import hashlib
+import random
+import re
 import plotly.graph_objects as go
 
 # --- PAGE CONFIG ---
@@ -21,6 +24,10 @@ if "last_scan_time" not in st.session_state:
     st.session_state.last_scan_time = None
 if "user_id" not in st.session_state:
     st.session_state.user_id = None
+if "user_email" not in st.session_state:
+    st.session_state.user_email = None
+if "just_registered_username" not in st.session_state:
+    st.session_state.just_registered_username = None
 
 STRATEGY_MODES = ["EMA_TREND", "EMA_CROSSOVER", "RSI_REVERSAL", "EMA_200_PULLBACK"]
 DEFAULT_WATCHLIST = [
@@ -92,6 +99,14 @@ else:
 conn = sqlite3.connect("paper_trading.db", check_same_thread=False)
 c = conn.cursor()
 
+c.execute('''CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT UNIQUE,
+    username TEXT UNIQUE,
+    password_hash TEXT,
+    created_at TEXT
+)''')
+
 c.execute('''CREATE TABLE IF NOT EXISTS strategies (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT DEFAULT 'default',
@@ -142,43 +157,110 @@ for tbl in ["strategies", "trades", "watchlist"]:
         c.execute(f"ALTER TABLE {tbl} ADD COLUMN user_id TEXT DEFAULT 'default'")
         conn.commit()
 
-# --- USER LOGIN GATE ---
+# --- AUTH HELPERS ---
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+def generate_unique_username(email: str) -> str:
+    prefix = email.split("@")[0].lower()
+    prefix = re.sub(r"[^a-z0-9]", "", prefix)[:10] or "trader"
+    for _ in range(20):
+        candidate = f"{prefix}_{random.randint(1000, 9999)}"
+        exists = c.execute("SELECT 1 FROM users WHERE username=?", (candidate,)).fetchone()
+        if not exists:
+            return candidate
+    return f"{prefix}_{random.randint(10000, 99999)}"
+
+def seed_new_user_data(username: str):
+    c.execute("SELECT COUNT(*) FROM strategies WHERE user_id=?", (username,))
+    if c.fetchone()[0] == 0:
+        c.execute(
+            "INSERT INTO strategies (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (username, "EMA_9_21_Trend", 9, 21, 200, 1, 55, 0.5, 1.5, 10, 1, "EMA_TREND"),
+        )
+        conn.commit()
+    c.execute("SELECT COUNT(*) FROM watchlist WHERE user_id=?", (username,))
+    if c.fetchone()[0] == 0:
+        for sym in DEFAULT_WATCHLIST:
+            c.execute("INSERT OR IGNORE INTO watchlist (user_id, symbol, active) VALUES (?, ?, 1)", (username, sym))
+        conn.commit()
+
+# --- AUTHENTICATION GATE ---
 if not st.session_state.user_id:
-    st.subheader("👤 Apna Individual Paper Trading Account Kholen")
-    st.caption("Har username ko apna alag ₹1,00,00,000 (1 Cr) Virtual Capital, alag Watchlist, aur alag Trade History milegi.")
-    with st.form("login_form"):
-        uname = st.text_input("Enter Username (e.g. aditya, trader123)", placeholder="Apna unique naam daalein...")
-        submit_login = st.form_submit_button("🚀 Start Trading (₹1 Cr Virtual Account)")
-        if submit_login:
-            clean_u = uname.strip().lower().replace(" ", "_")
-            if len(clean_u) < 2:
-                st.error("Kam se kam 2 characters ka username daalein.")
-            else:
-                st.session_state.user_id = clean_u
-                # Seed default strategy & watchlist for new user
-                c.execute("SELECT COUNT(*) FROM strategies WHERE user_id=?", (clean_u,))
-                if c.fetchone()[0] == 0:
-                    c.execute(
-                        "INSERT INTO strategies (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (clean_u, "EMA_9_21_Trend", 9, 21, 200, 1, 55, 0.5, 1.5, 10, 1, "EMA_TREND"),
-                    )
-                    conn.commit()
-                c.execute("SELECT COUNT(*) FROM watchlist WHERE user_id=?", (clean_u,))
-                if c.fetchone()[0] == 0:
-                    for sym in DEFAULT_WATCHLIST:
-                        c.execute("INSERT OR IGNORE INTO watchlist (user_id, symbol, active) VALUES (?, ?, 1)", (clean_u, sym))
-                    conn.commit()
-                st.rerun()
+    st.subheader("🔐 Sign Up or Log In to Access AlgoVault")
+    st.caption("Every account receives an isolated ₹1,00,00,000 (₹1 Cr) Virtual Capital, private Watchlist, and persistent Trade History.")
+
+    if st.session_state.just_registered_username:
+        st.success(
+            f"Account created successfully! Your assigned Username is: **`{st.session_state.just_registered_username}`**. "
+            "Please save it — you can use this username to log in anytime."
+        )
+
+    auth_tab1, auth_tab2 = st.tabs(["🔑 Log In (Username / Email)", "✨ Sign Up (Create Account)"])
+
+    with auth_tab1:
+        with st.form("login_form"):
+            identifier = st.text_input("Username or Email", placeholder="Enter your username or registered email")
+            login_pw = st.text_input("Password", type="password", placeholder="Enter your password")
+            submit_login = st.form_submit_button("🚀 Log In to Paper Trading Engine")
+            if submit_login:
+                clean_id = identifier.strip().lower()
+                if not clean_id or not login_pw:
+                    st.error("Please enter both your username/email and password.")
+                else:
+                    row = c.execute(
+                        "SELECT username, email, password_hash FROM users WHERE username = ? OR email = ?",
+                        (clean_id, clean_id),
+                    ).fetchone()
+                    if row and row[2] == hash_password(login_pw):
+                        st.session_state.user_id = row[0]
+                        st.session_state.user_email = row[1]
+                        st.session_state.just_registered_username = None
+                        seed_new_user_data(row[0])
+                        st.rerun()
+                    else:
+                        st.error("Invalid username/email or password. If you are new, please switch to the Sign Up tab.")
+
+    with auth_tab2:
+        with st.form("signup_form"):
+            new_email = st.text_input("Email Address (e.g., your Gmail)", placeholder="you@gmail.com")
+            new_pw = st.text_input("Create Password", type="password", placeholder="Minimum 6 characters")
+            confirm_pw = st.text_input("Confirm Password", type="password", placeholder="Re-enter your password")
+            submit_signup = st.form_submit_button("✅ Create Free Account & Generate Username")
+            if submit_signup:
+                clean_email = new_email.strip().lower()
+                if not re.match(r"^[^@]+@[^@]+\.[^@]+$", clean_email):
+                    st.error("Please enter a valid email address.")
+                elif len(new_pw) < 6:
+                    st.error("Password must be at least 6 characters long.")
+                elif new_pw != confirm_pw:
+                    st.error("Passwords do not match.")
+                else:
+                    existing = c.execute("SELECT 1 FROM users WHERE email = ?", (clean_email,)).fetchone()
+                    if existing:
+                        st.error("This email is already registered. Please log in using the Log In tab.")
+                    else:
+                        assigned_username = generate_unique_username(clean_email)
+                        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        c.execute(
+                            "INSERT INTO users (email, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                            (clean_email, assigned_username, hash_password(new_pw), now_str),
+                        )
+                        conn.commit()
+                        seed_new_user_data(assigned_username)
+                        st.session_state.just_registered_username = assigned_username
+                        st.rerun()
     st.stop()
 
 USER_ID = st.session_state.user_id
 
 u_col1, u_col2 = st.columns([4, 1])
 with u_col1:
-    st.caption(f"👤 Logged in as: **{USER_ID}** | Overnight Crypto Support: **ON** (BTC-USD, ETH-USD)")
+    st.caption(f"👤 Logged in as: **{USER_ID}** ({st.session_state.user_email}) | Overnight Crypto Support: **ON** (BTC-USD, ETH-USD)")
 with u_col2:
-    if st.button("🚪 Switch User", use_container_width=True):
+    if st.button("🚪 Log Out", use_container_width=True):
         st.session_state.user_id = None
+        st.session_state.user_email = None
         st.session_state.last_scan_logs = []
         st.rerun()
 
@@ -213,12 +295,12 @@ def get_strategy_pnl_stats(strategy_name: str, fallback_capital: float = INITIAL
 def rename_strategy(old_name: str, new_name: str):
     clean_new = (new_name or "").strip()
     if not clean_new:
-        return False, "Strategy name khali nahi ho sakta."
+        return False, "Strategy name cannot be empty."
     if clean_new == old_name:
-        return False, "Naya naam purane naam se alag hona chahiye."
+        return False, "The new name must be different from the current name."
     exists = c.execute("SELECT 1 FROM strategies WHERE user_id = ? AND name = ?", (USER_ID, clean_new)).fetchone()
     if exists:
-        return False, f"'{clean_new}' naam ki strategy pehle se maujood hai."
+        return False, f"A strategy named '{clean_new}' already exists."
     c.execute("UPDATE strategies SET name = ? WHERE user_id = ? AND name = ?", (clean_new, USER_ID, old_name))
     c.execute("UPDATE trades SET strategy_name = ? WHERE user_id = ? AND strategy_name = ?", (clean_new, USER_ID, old_name))
     conn.commit()
@@ -308,7 +390,7 @@ def check_strategy_signal(df, strat):
     return signal_side, debug_info
 
 def check_overnight_exit(df, trade):
-    """Checks all candles AFTER entry_time so SL/TP hits while laptop was OFF get caught."""
+    """Checks all candles after entry_time so SL/TP hits while offline are caught automatically."""
     side = str(trade["side"]).upper()
     sl_px = float(trade["sl_price"])
     tp_px = float(trade["tp_price"])
@@ -348,16 +430,16 @@ def run_algo_engine(watchlist, interval):
     logs = []
 
     if strategies.empty:
-        logs.append("⚠️ Koi bhi active strategy nahi hai! Strategy Vault mein add karein.")
+        logs.append("⚠️ No active strategies found. Please add or activate a strategy in the Strategy Vault.")
         return logs
     if not watchlist:
-        logs.append("⚠️ Watchlist khali hai!")
+        logs.append("⚠️ Watchlist is empty. Please add at least one stock or crypto symbol.")
         return logs
 
     for sym in watchlist:
         df = fetch_candles(sym, interval)
         if len(df) < 30:
-            logs.append(f"⚠️ {sym}: Enough candle data nahi mila ({len(df)} candles).")
+            logs.append(f"⚠️ {sym}: Not enough candle data available ({len(df)} candles).")
             continue
         ltp = float(df["Close"].iloc[-1])
 
@@ -381,7 +463,7 @@ def run_algo_engine(watchlist, interval):
                 (open_trades["symbol"] == sym) & (open_trades["strategy_name"] == strat["name"])
             ].empty
             if already_open:
-                logs.append(f"⏳ {sym} ({strat['name']}): Position OPEN hai (holding until TP/SL/Manual exit).")
+                logs.append(f"⏳ {sym} ({strat['name']}): Position is OPEN (holding until TP, SL, or manual exit).")
                 continue
 
             signal_side, debug_info = check_strategy_signal(df, strat)
@@ -502,70 +584,4 @@ if not open_df.empty:
 
 net_pnl = realized_pnl + unrealized_pnl
 m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Virtual Capital", f"₹{INITIAL_CAPITAL + net_pnl:,.2f}", f"₹{net_pnl:,.2f}")
-m2.metric("Realized P&L", f"₹{realized_pnl:,.2f}")
-m3.metric("Unrealized P&L", f"₹{unrealized_pnl:,.2f}")
-m4.metric("Open Positions", len(open_df))
-m5.metric("Closed Trades", len(closed_df))
-
-if st.session_state.last_scan_logs:
-    with st.expander("📋 Latest Scan Logs", expanded=True):
-        for lg in st.session_state.last_scan_logs:
-            st.caption(lg)
-
-tab1, tab2, tab3 = st.tabs(["📂 Open Positions", "🧠 Strategy Vault", "📜 Trade History"])
-
-with tab1:
-    if open_df.empty:
-        st.info("No open trades right now.")
-    else:
-        st.dataframe(open_df, use_container_width=True)
-        trade_options = {
-            f"#{int(r['id'])} | {r['symbol']} | {r['side']} | Qty {r['qty']} | {r['strategy_name']}": r
-            for _, r in open_df.iterrows()
-        }
-        selected_label = st.selectbox("Select Trade to Square-Off", list(trade_options.keys()), key="sq_off_sel")
-        c_sq1, c_sq2 = st.columns(2)
-        with c_sq1:
-            if st.button("🔴 Square-Off Selected Trade", use_container_width=True):
-                msg = close_trade_by_id(trade_options[selected_label], interval=timeframe, reason="MANUAL SQUARE-OFF")
-                st.success(msg)
-                st.rerun()
-        with c_sq2:
-            if st.button("🚨 Exit All Open Trades", use_container_width=True):
-                for _, row in open_df.iterrows():
-                    close_trade_by_id(row, interval=timeframe, reason="EXIT ALL")
-                st.rerun()
-
-with tab2:
-    strat_df = pd.read_sql_query("SELECT * FROM strategies WHERE user_id=?", conn, params=(USER_ID,))
-    if not strat_df.empty:
-        st.dataframe(strat_df, use_container_width=True)
-    with st.form("new_strat_form"):
-        st.write("➕ Add New Strategy")
-        c1, c2, c3, c4, c5 = st.columns(5)
-        s_name = c1.text_input("Strategy Name", "Crypto_EMA_9_21")
-        s_type = c2.selectbox("Strategy Type", STRATEGY_MODES, index=0)
-        f_ema = c3.number_input("Fast EMA", 2, 100, 9)
-        s_ema = c4.number_input("Slow EMA", 5, 200, 21)
-        t_ema = c5.number_input("3rd EMA (Trend)", 20, 500, 200)
-        c6, c7, c8, c9, c10 = st.columns(5)
-        qty = c6.number_input("Quantity", 0.001, 1000.0, 1.0)
-        use_rsi = c7.checkbox("Use RSI Filter", False)
-        rsi_min = c8.number_input("Min RSI", 10, 90, 50)
-        sl_pct = c9.number_input("Stop-Loss (%)", 0.1, 20.0, 1.0)
-        tp_pct = c10.number_input("Target (%)", 0.1, 50.0, 2.5)
-        if st.form_submit_button("⚡ Save Strategy"):
-            c.execute(
-                "INSERT INTO strategies (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?,1,?)",
-                (USER_ID, s_name, f_ema, s_ema, t_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
-            )
-            conn.commit()
-            st.success(f"Saved '{s_name}'!")
-            st.rerun()
-
-with tab3:
-    if closed_df.empty:
-        st.info("No closed trades yet.")
-    else:
-        st.dataframe(closed_df, use_container_width=True)
+m1.metric("Virtual Capital", f"₹{INITIAL_CAPITAL + net_pnl:,.2f}", f"₹
