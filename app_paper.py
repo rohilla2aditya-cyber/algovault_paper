@@ -594,7 +594,20 @@ m2.metric("Realized P&L", f"₹{realized_pnl:,.2f}")
 m3.metric("Unrealized P&L", f"₹{unrealized_pnl:,.2f}")
 m4.metric("Open Positions", len(open_df))
 m5.metric("Closed Trades", len(closed_df))
+total_closed = len(closed_df)
+    winning_trades = closed_df[closed_df["pnl"] > 0] if total_closed > 0 else pd.DataFrame()
+    losing_trades = closed_df[closed_df["pnl"] < 0] if total_closed > 0 else pd.DataFrame()
 
+    win_rate = (len(winning_trades) / total_closed * 100) if total_closed > 0 else 0.0
+    gross_profit = winning_trades["pnl"].sum() if not winning_trades.empty else 0.0
+    gross_loss = abs(losing_trades["pnl"].sum()) if not losing_trades.empty else 0.0
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (float("inf") if gross_profit > 0 else 0.0)
+    pf_display = f"{profit_factor:.2f}" if profit_factor != float("inf") else "∞"
+
+    a_col1, a_col2, a_col3 = st.columns(3)
+    a_col1.metric("Win Rate", f"{win_rate:.1f}%", f"{len(winning_trades)}W / {len(losing_trades)}L")
+    a_col2.metric("Profit Factor", pf_display)
+    a_col3.metric("Gross Profit / Loss", f"₹{gross_profit:,.0f} / ₹{gross_loss:,.0f}")
 if st.session_state.last_scan_logs:
     with st.expander("📋 Latest Scan Logs", expanded=True):
         for lg in st.session_state.last_scan_logs:
