@@ -348,4 +348,4 @@ def check_strategy_signal(df, strat):
     prev_slow, curr_slow = float(df["slow"].iloc[-3]), float(df["slow"].iloc[-2])
     curr_trend = float(df["trend"].iloc[-2])
     prev_rsi, curr_rsi = float(df["rsi"].iloc[-3]), float(df["rsi"].iloc[-2])
-    curr_open = float(df["Open"].
+  
