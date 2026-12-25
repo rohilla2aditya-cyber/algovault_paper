@@ -225,27 +225,39 @@ if not st.session_state.user_id:
                     else:
                         st.error("Invalid username/email or password. If you are new, please switch to the Sign Up tab.")
 
-    with auth_tab2:
-        strat_df = pd.read_sql_query("SELECT * FROM strategies WHERE user_id=? ORDER BY id DESC", conn, params=(USER_ID,))
-        if not strat_df.empty:
-            st.dataframe(strat_df, use_container_width=True)
-        st.markdown("#### ⚡ Quick Apply & Run Saved Strategy")
-        strat_names = strat_df["name"].tolist()
-        q_col1, q_col2, q_col3, q_col4 = st.columns([2, 1, 1, 1])
-        selected_strat = q_col1.selectbox("Select Strategy", strat_names, key="quick_strat_sel")
-        exclusive_mode = q_col2.checkbox("Only this active", value=True, key="exclusive_strat_chk")
+with auth_tab2:
+        new_username = st.text_input("Choose Username", placeholder="e.g. aditya_trader", key="signup_user")
+        new_email = st.text_input("Email Address", placeholder="you@example.com", key="signup_email")
+        new_pw = st.text_input("Create Password", type="password", key="signup_pw")
+        new_pw2 = st.text_input("Confirm Password", type="password", key="signup_pw2")
+        submit_signup = st.button("✨ Create Account", use_container_width=True)
 
-        if q_col3.button("⚡ Apply & Run", use_container_width=True):
-            with st.spinner(f"Applying '{selected_strat}' and scanning..."):
-                apply_and_run_strategy(selected_strat, watchlist, timeframe, exclusive=exclusive_mode)
-            st.rerun()
-
-        if q_col4.button("🗑️ Delete", use_container_width=True):
-            c.execute("DELETE FROM strategies WHERE user_id=? AND name=?", (USER_ID, selected_strat))
-            conn.commit()
-            st.success(f"Deleted '{selected_strat}'.")
-            st.rerun()
-
+        if submit_signup:
+            clean_user = new_username.strip().lower()
+            clean_mail = new_email.strip().lower()
+            if not clean_user or not clean_mail or not new_pw:
+                st.error("Please fill in username, email, and password.")
+            elif new_pw != new_pw2:
+                st.error("Passwords do not match.")
+            else:
+                exists = c.execute(
+                    "SELECT 1 FROM users WHERE username = ? OR email = ?",
+                    (clean_user, clean_mail),
+                ).fetchone()
+                if exists:
+                    st.error("Username or email already exists. Please log in instead.")
+                else:
+                    c.execute(
+                        "INSERT INTO users (username, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                        (clean_user, clean_mail, hash_password(new_pw), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                    )
+                    conn.commit()
+                    seed_new_user_data(clean_user)
+                    st.session_state.user_id = clean_user
+                    st.session_state.user_email = clean_mail
+                    st.session_state.just_registered_username = clean_user
+                    st.success("Account created! Loading AlgoVault...")
+                    st.rerun()
         with st.expander("✏️ Rename Selected Strategy"):
             new_s_name = st.text_input("New Strategy Name", value=selected_strat, key="rename_strat_input")
             if st.button("Save New Name", key="rename_strat_btn"):
