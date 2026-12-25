@@ -261,10 +261,7 @@ if not st.session_state.user_id:
     st.stop()
 
 USER_ID = st.session_state.user_id
-
-u_col1, u_col2 = st.columns([4, 1])
-with u_col1:
-    st.caption(f"👤 Logged in as: **{USER_ID}** ({st.session_state.user_email}) | Overnight Crypto Support: **ON** (BTC-USD, ETH-USD)")
+_, u_col2 = st.columns([5, 1])
 with u_col2:
     if st.button("🚪 Log Out", use_container_width=True):
         st.session_state.user_id = None
