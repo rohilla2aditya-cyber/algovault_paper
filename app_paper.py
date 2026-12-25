@@ -391,4 +391,271 @@ def check_strategy_signal(df, strat):
         bear_cross = (prev_fast >= prev_slow) and (curr_fast < curr_slow)
         if bull_cross and buy_rsi_ok:
             signal_side = "BUY"
-        elif bear_cross and
+        elif bear_cross and sell_rsi_ok:
+                signal_side = "SELL"
+
+    debug_info = f"Close: {curr_close:.2f} | Fast: {curr_fast:.2f} | Slow: {curr_slow:.2f} | RSI: {curr_rsi:.1f}"
+    return signal_side, debug_info
+
+def check_overnight_exit(df, trade):
+    """Checks all candles after entry_time so SL/TP hits while offline are caught automatically."""
+    side = str(trade["side"]).upper()
+    sl_px = float(trade["sl_price"])
+    tp_px = float(trade["tp_price"])
+    time_col = "Datetime" if "Datetime" in df.columns else ("Date" if "Date" in df.columns else None)
+
+    check_df = df.copy()
+    if time_col and trade.get("entry_time"):
+        try:
+            entry_dt = pd.to_datetime(trade["entry_time"])
+            ts = pd.to_datetime(check_df[time_col])
+            if ts.dt.tz is not None:
+                entry_dt = entry_dt.tz_localize(ts.dt.tz) if entry_dt.tzinfo is None else entry_dt.tz_convert(ts.dt.tz)
+            after_entry = check_df[ts >= entry_dt]
+            if not after_entry.empty:
+                check_df = after_entry
+        except Exception:
+            pass
+
+    for _, row in check_df.iterrows():
+        hi = float(row["High"])
+        lo = float(row["Low"])
+        if side == "SELL":
+            if hi >= sl_px:
+                return "SL HIT", sl_px
+            if lo <= tp_px:
+                return "TARGET HIT", tp_px
+        else:  # BUY
+            if lo <= sl_px:
+                return "SL HIT", sl_px
+            if hi >= tp_px:
+                return "TARGET HIT", tp_px
+    return None, None
+
+def run_algo_engine(watchlist, interval):
+    strategies = pd.read_sql_query("SELECT * FROM strategies WHERE active=1 AND user_id=?", conn, params=(USER_ID,))
+    open_trades = pd.read_sql_query("SELECT * FROM trades WHERE status='OPEN' AND user_id=?", conn, params=(USER_ID,))
+    logs = []
+
+    if strategies.empty:
+        logs.append("⚠️ No active strategies found. Please add or activate a strategy in the Strategy Vault.")
+        return logs
+    if not watchlist:
+        logs.append("⚠️ Watchlist is empty. Please add at least one stock or crypto symbol.")
+        return logs
+
+    for sym in watchlist:
+        df = fetch_candles(sym, interval)
+        if len(df) < 30:
+            logs.append(f"⚠️ {sym}: Not enough candle data available ({len(df)} candles).")
+            continue
+        ltp = float(df["Close"].iloc[-1])
+
+        # 1. OVERNIGHT + LIVE EXIT CHECK
+        sym_open = open_trades[open_trades["symbol"] == sym]
+        for _, trade in sym_open.iterrows():
+            exit_reason, exit_px = check_overnight_exit(df, trade)
+            if exit_reason:
+                pnl = calc_pnl(trade["side"], trade["entry_price"], exit_px, trade["qty"])
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute(
+                    "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=? AND user_id=?",
+                    (exit_px, pnl, now_str, trade["id"], USER_ID),
+                )
+                conn.commit()
+                logs.append(f"🔴 EXIT ({trade['side']} {exit_reason}): {sym} @ ₹{exit_px:.2f} | P&L: ₹{pnl}")
+
+        # 2. ENTRY CHECK
+        for _, strat in strategies.iterrows():
+            already_open = not open_trades[
+                (open_trades["symbol"] == sym) & (open_trades["strategy_name"] == strat["name"])
+            ].empty
+            if already_open:
+                logs.append(f"⏳ {sym} ({strat['name']}): Position is OPEN (holding until TP, SL, or manual exit).")
+                continue
+
+            signal_side, debug_info = check_strategy_signal(df, strat)
+            if signal_side == "BUY":
+                sl_px = round(ltp * (1 - strat["sl_pct"] / 100), 2)
+                tp_px = round(ltp * (1 + strat["tp_pct"] / 100), 2)
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute(
+                    """INSERT INTO trades (user_id, symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (USER_ID, sym, strat["name"], "BUY", float(strat["qty"]), ltp, sl_px, tp_px, "OPEN", now_str),
+                )
+                conn.commit()
+                logs.append(f"🟢 AUTO BUY: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
+            elif signal_side == "SELL":
+                sl_px = round(ltp * (1 + strat["sl_pct"] / 100), 2)
+                tp_px = round(ltp * (1 - strat["tp_pct"] / 100), 2)
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute(
+                    """INSERT INTO trades (user_id, symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (USER_ID, sym, strat["name"], "SELL", float(strat["qty"]), ltp, sl_px, tp_px, "OPEN", now_str),
+                )
+                conn.commit()
+                logs.append(f"🟠 AUTO SELL: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
+            else:
+                logs.append(f"⚪ SKIP: {sym} [{strat['name']}] -> {debug_info}")
+
+    return logs
+
+def apply_and_run_strategy(strategy_name: str, watchlist: list, interval: str, exclusive: bool = True):
+    if exclusive:
+        c.execute("UPDATE strategies SET active = 0 WHERE user_id = ?", (USER_ID,))
+    c.execute("UPDATE strategies SET active = 1 WHERE user_id = ? AND name = ?", (USER_ID, strategy_name))
+    conn.commit()
+    logs = run_algo_engine(watchlist, interval)
+    st.session_state.last_scan_logs = [f"⚡ Applied & Ran: {strategy_name}"] + logs
+    st.session_state.last_scan_time = datetime.now().strftime("%H:%M:%S")
+    return logs
+
+def close_trade_by_id(trade_row, interval: str = "5m", reason: str = "MANUAL"):
+    trade_id = int(trade_row["id"])
+    sym = trade_row["symbol"]
+    df_tmp = fetch_candles(sym, interval)
+    curr_px = float(df_tmp["Close"].iloc[-1]) if not df_tmp.empty else float(trade_row["entry_price"])
+    pnl = calc_pnl(trade_row["side"], trade_row["entry_price"], curr_px, trade_row["qty"])
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    c.execute(
+        "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=? AND user_id=? AND status='OPEN'",
+        (curr_px, pnl, now_str, trade_id, USER_ID),
+    )
+    conn.commit()
+    return f"🔴 {reason} EXIT (#{trade_id} {sym}): @ ₹{curr_px:.2f} | P&L: ₹{pnl}"
+
+# --- TOP CONTROLS ---
+wl_df = pd.read_sql_query("SELECT * FROM watchlist WHERE user_id=? ORDER BY symbol", conn, params=(USER_ID,))
+saved_symbols = wl_df["symbol"].tolist()
+default_active = wl_df[wl_df["active"] == 1]["symbol"].tolist()
+
+col1, col2, col3 = st.columns([2, 1, 1])
+with col1:
+    watchlist = st.multiselect("Active Watchlist Stocks / Crypto", options=saved_symbols, default=default_active)
+    with st.form("add_watchlist_form", clear_on_submit=True):
+        add_c1, add_c2 = st.columns([3, 1])
+        new_sym_raw = add_c1.text_input("Add Stock / Crypto", placeholder="e.g. BTC-USD, ETH-USD, WIPRO.NS, ^NSEI")
+        if add_c2.form_submit_button("➕ Add"):
+            added = add_watchlist_symbols(new_sym_raw)
+            if added:
+                st.success(f"Added: {', '.join(added)}")
+                st.rerun()
+
+with col2:
+    timeframe = st.selectbox("Candle Timeframe", ["1m", "5m", "15m", "30m", "1h", "1d"], index=1)
+with col3:
+    st.write("")
+    auto_run = st.toggle("🔄 Auto-Run Loop (60s)", value=False)
+
+@st.fragment(run_every=60)
+def auto_scan_worker():
+    if auto_run:
+        st.session_state.last_scan_logs = run_algo_engine(watchlist, timeframe)
+        st.session_state.last_scan_time = datetime.now().strftime("%H:%M:%S")
+        st.rerun()
+
+auto_scan_worker()
+
+btn_col1, btn_col2 = st.columns([1, 3])
+with btn_col1:
+    scan_clicked = st.button("▶ Run Algo Scan Now")
+with btn_col2:
+    if st.session_state.last_scan_time:
+        st.caption(f"🕒 Last Scan: **{st.session_state.last_scan_time}**")
+
+if scan_clicked:
+    with st.spinner("Scanning live market data & checking overnight SL/TP..."):
+        st.session_state.last_scan_logs = run_algo_engine(watchlist, timeframe)
+        st.session_state.last_scan_time = datetime.now().strftime("%H:%M:%S")
+        st.rerun()
+
+# --- PORTFOLIO METRICS ---
+all_trades = pd.read_sql_query("SELECT * FROM trades WHERE user_id=?", conn, params=(USER_ID,))
+closed_df = all_trades[all_trades["status"] == "CLOSED"]
+open_df = all_trades[all_trades["status"] == "OPEN"].copy()
+realized_pnl = closed_df["pnl"].sum() if not closed_df.empty else 0.0
+
+unrealized_pnl = 0.0
+if not open_df.empty:
+    ltp_list, upnl_list = [], []
+    for _, r in open_df.iterrows():
+        df_live = fetch_candles(r["symbol"], timeframe)
+        curr_ltp = float(df_live["Close"].iloc[-1]) if not df_live.empty else float(r["entry_price"])
+        upnl = calc_pnl(r["side"], r["entry_price"], curr_ltp, r["qty"])
+        ltp_list.append(round(curr_ltp, 2))
+        upnl_list.append(upnl)
+    open_df["Live LTP"] = ltp_list
+    open_df["Unrealized P&L"] = upnl_list
+    unrealized_pnl = sum(upnl_list)
+
+net_pnl = realized_pnl + unrealized_pnl
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Virtual Capital", f"₹{INITIAL_CAPITAL + net_pnl:,.2f}", f"₹{net_pnl:,.2f}")
+m2.metric("Realized P&L", f"₹{realized_pnl:,.2f}")
+m3.metric("Unrealized P&L", f"₹{unrealized_pnl:,.2f}")
+m4.metric("Open Positions", len(open_df))
+m5.metric("Closed Trades", len(closed_df))
+
+if st.session_state.last_scan_logs:
+    with st.expander("📋 Latest Scan Logs", expanded=True):
+        for lg in st.session_state.last_scan_logs:
+            st.caption(lg)
+
+tab1, tab2, tab3 = st.tabs(["📂 Open Positions", "🧠 Strategy Vault", "📜 Trade History"])
+
+with tab1:
+    if open_df.empty:
+        st.info("No open trades right now.")
+    else:
+        st.dataframe(open_df, use_container_width=True)
+        trade_options = {
+            f"#{int(r['id'])} | {r['symbol']} | {r['side']} | Qty {r['qty']} | {r['strategy_name']}": r
+            for _, r in open_df.iterrows()
+        }
+        selected_label = st.selectbox("Select Trade to Square-Off", list(trade_options.keys()), key="sq_off_sel")
+        c_sq1, c_sq2 = st.columns(2)
+        with c_sq1:
+            if st.button("🔴 Square-Off Selected Trade", use_container_width=True):
+                msg = close_trade_by_id(trade_options[selected_label], interval=timeframe, reason="MANUAL SQUARE-OFF")
+                st.success(msg)
+                st.rerun()
+        with c_sq2:
+            if st.button("🚨 Exit All Open Trades", use_container_width=True):
+                for _, row in open_df.iterrows():
+                    close_trade_by_id(row, interval=timeframe, reason="EXIT ALL")
+                st.rerun()
+
+with tab2:
+    strat_df = pd.read_sql_query("SELECT * FROM strategies WHERE user_id=?", conn, params=(USER_ID,))
+    if not strat_df.empty:
+        st.dataframe(strat_df, use_container_width=True)
+    with st.form("new_strat_form"):
+        st.write("➕ Add New Strategy")
+        c1, c2, c3, c4, c5 = st.columns(5)
+        s_name = c1.text_input("Strategy Name", "Crypto_EMA_9_21")
+        s_type = c2.selectbox("Strategy Type", STRATEGY_MODES, index=0)
+        f_ema = c3.number_input("Fast EMA", 2, 100, 9)
+        s_ema = c4.number_input("Slow EMA", 5, 200, 21)
+        t_ema = c5.number_input("3rd EMA (Trend)", 20, 500, 200)
+        c6, c7, c8, c9, c10 = st.columns(5)
+        qty = c6.number_input("Quantity", 0.001, 1000.0, 1.0)
+        use_rsi = c7.checkbox("Use RSI Filter", False)
+        rsi_min = c8.number_input("Min RSI", 10, 90, 50)
+        sl_pct = c9.number_input("Stop-Loss (%)", 0.1, 20.0, 1.0)
+        tp_pct = c10.number_input("Target (%)", 0.1, 50.0, 2.5)
+        if st.form_submit_button("⚡ Save Strategy"):
+            c.execute(
+                "INSERT INTO strategies (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?,1,?)",
+                (USER_ID, s_name, f_ema, s_ema, t_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
+            )
+            conn.commit()
+            st.success(f"Saved '{s_name}'!")
+            st.rerun()
+
+with tab3:
+    if closed_df.empty:
+        st.info("No closed trades yet.")
+    else:
+        st.dataframe(closed_df, use_container_width=True)
