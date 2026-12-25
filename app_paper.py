@@ -172,18 +172,22 @@ def generate_unique_username(email: str) -> str:
     return f"{prefix}_{random.randint(10000, 99999)}"
 
 def seed_new_user_data(username: str):
-    c.execute("SELECT COUNT(*) FROM strategies WHERE user_id=?", (username,))
-    if c.fetchone()[0] == 0:
-        c.execute(
-            "INSERT INTO strategies (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (username, "EMA_9_21_Trend", 9, 21, 200, 1, 55, 0.5, 1.5, 10, 1, "EMA_TREND"),
-        )
+    try:
+        c.execute("SELECT COUNT(*) FROM strategies WHERE user_id=?", (username,))
+        if c.fetchone()[0] == 0:
+            c.execute(
+                """INSERT OR IGNORE INTO strategies
+                   (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (username, "EMA_9_21_Trend", 9, 21, 200, 1, 55, 0.5, 1.5, 10, 1, "EMA_TREND"),
+            )
+        c.execute("SELECT COUNT(*) FROM watchlist WHERE user_id=?", (username,))
+        if c.fetchone()[0] == 0:
+            for sym in DEFAULT_WATCHLIST:
+                c.execute("INSERT OR IGNORE INTO watchlist (user_id, symbol, active) VALUES (?, ?, 1)", (username, sym))
         conn.commit()
-    c.execute("SELECT COUNT(*) FROM watchlist WHERE user_id=?", (username,))
-    if c.fetchone()[0] == 0:
-        for sym in DEFAULT_WATCHLIST:
-            c.execute("INSERT OR IGNORE INTO watchlist (user_id, symbol, active) VALUES (?, ?, 1)", (username, sym))
-        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
 
 # --- AUTHENTICATION GATE ---
 if not st.session_state.user_id:
@@ -242,14 +246,18 @@ if not st.session_state.user_id:
                     else:
                         assigned_username = generate_unique_username(clean_email)
                         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        c.execute(
-                            "INSERT INTO users (email, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
-                            (clean_email, assigned_username, hash_password(new_pw), now_str),
-                        )
-                        conn.commit()
-                        seed_new_user_data(assigned_username)
-                        st.session_state.just_registered_username = assigned_username
-                        st.rerun()
+                        try:
+                            c.execute(
+                                "INSERT INTO users (email, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                                (clean_email, assigned_username, hash_password(new_pw), now_str),
+                            )
+                            conn.commit()
+                            seed_new_user_data(assigned_username)
+                            st.session_state.just_registered_username = assigned_username
+                            st.rerun()
+                        except sqlite3.IntegrityError:
+                            conn.rollback()
+                            st.error("Account already exists or could not be created. Please try logging in.")
     st.stop()
 
 USER_ID = st.session_state.user_id
@@ -348,4 +356,39 @@ def check_strategy_signal(df, strat):
     prev_slow, curr_slow = float(df["slow"].iloc[-3]), float(df["slow"].iloc[-2])
     curr_trend = float(df["trend"].iloc[-2])
     prev_rsi, curr_rsi = float(df["rsi"].iloc[-3]), float(df["rsi"].iloc[-2])
-  
+    curr_open = float(df["Open"].iloc[-2])
+    curr_close = float(df["Close"].iloc[-2])
+
+    rsi_min = float(strat["rsi_min"])
+    rsi_max_short = 100.0 - rsi_min
+    use_rsi = int(strat["use_rsi"]) == 1
+    buy_rsi_ok = (curr_rsi >= rsi_min) if use_rsi else True
+    sell_rsi_ok = (curr_rsi <= rsi_max_short) if use_rsi else True
+
+    signal_side = None
+    if stype == "RSI_REVERSAL":
+        if (prev_rsi < rsi_min) and (curr_rsi >= rsi_min):
+            signal_side = "BUY"
+        elif (prev_rsi > rsi_max_short) and (curr_rsi <= rsi_max_short):
+            signal_side = "SELL"
+    elif stype == "EMA_TREND":
+        if (curr_close > curr_fast) and (curr_fast > curr_slow) and buy_rsi_ok:
+            signal_side = "BUY"
+        elif (curr_close < curr_fast) and (curr_fast < curr_slow) and sell_rsi_ok:
+            signal_side = "SELL"
+    elif stype == "EMA_200_PULLBACK":
+        if len(df) >= max(trend_period, 15):
+            recent = df.iloc[-12:-2]
+            was_far_above = ((recent["High"] - recent["trend"]) / recent["trend"]).max() > 0.005
+            was_far_below = ((recent["trend"] - recent["Low"]) / recent["trend"]).max() > 0.005
+            dist_pct = abs(curr_close - curr_trend) / curr_trend
+            if was_far_above and (dist_pct <= 0.002) and (curr_close >= curr_trend) and (curr_close > curr_open) and buy_rsi_ok:
+                signal_side = "BUY"
+            elif was_far_below and (dist_pct <= 0.002) and (curr_close <= curr_trend) and (curr_close < curr_open) and sell_rsi_ok:
+                signal_side = "SELL"
+    else:
+        bull_cross = (prev_fast <= prev_slow) and (curr_fast > curr_slow)
+        bear_cross = (prev_fast >= prev_slow) and (curr_fast < curr_slow)
+        if bull_cross and buy_rsi_ok:
+            signal_side = "BUY"
+        elif bear_cross and
