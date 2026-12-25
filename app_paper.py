@@ -225,11 +225,10 @@ if not st.session_state.user_id:
                     else:
                         st.error("Invalid username/email or password. If you are new, please switch to the Sign Up tab.")
 
-    with auth_tab2:
-    strat_df = pd.read_sql_query("SELECT * FROM strategies WHERE user_id=? ORDER BY id DESC", conn, params=(USER_ID,))
-    if not strat_df.empty:
-        st.dataframe(strat_df, use_container_width=True)
-
+   with auth_tab2:
+        strat_df = pd.read_sql_query("SELECT * FROM strategies WHERE user_id=? ORDER BY id DESC", conn, params=(USER_ID,))
+        if not strat_df.empty:
+            st.dataframe(strat_df, use_container_width=True)
         st.markdown("#### ⚡ Quick Apply & Run Saved Strategy")
         strat_names = strat_df["name"].tolist()
         q_col1, q_col2, q_col3, q_col4 = st.columns([2, 1, 1, 1])
