@@ -225,41 +225,73 @@ if not st.session_state.user_id:
                     else:
                         st.error("Invalid username/email or password. If you are new, please switch to the Sign Up tab.")
 
-    with auth_tab2:
-        with st.form("signup_form"):
-            new_email = st.text_input("Email Address (e.g., your Gmail)", placeholder="you@gmail.com")
-            new_pw = st.text_input("Create Password", type="password", placeholder="Minimum 6 characters")
-            confirm_pw = st.text_input("Confirm Password", type="password", placeholder="Re-enter your password")
-            submit_signup = st.form_submit_button("✅ Create Free Account & Generate Username")
-            if submit_signup:
-                clean_email = new_email.strip().lower()
-                if not re.match(r"^[^@]+@[^@]+\.[^@]+$", clean_email):
-                    st.error("Please enter a valid email address.")
-                elif len(new_pw) < 6:
-                    st.error("Password must be at least 6 characters long.")
-                elif new_pw != confirm_pw:
-                    st.error("Passwords do not match.")
-                else:
-                    existing = c.execute("SELECT 1 FROM users WHERE email = ?", (clean_email,)).fetchone()
-                    if existing:
-                        st.error("This email is already registered. Please log in using the Log In tab.")
-                    else:
-                        assigned_username = generate_unique_username(clean_email)
-                        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        try:
-                            c.execute(
-                                "INSERT INTO users (email, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
-                                (clean_email, assigned_username, hash_password(new_pw), now_str),
-                            )
-                            conn.commit()
-                            seed_new_user_data(assigned_username)
-                            st.session_state.just_registered_username = assigned_username
-                            st.rerun()
-                        except sqlite3.IntegrityError:
-                            conn.rollback()
-                            st.error("Account already exists or could not be created. Please try logging in.")
-    st.stop()
+ with tab2:
+    strat_df = pd.read_sql_query("SELECT * FROM strategies WHERE user_id=? ORDER BY id DESC", conn, params=(USER_ID,))
+    if not strat_df.empty:
+        st.dataframe(strat_df, use_container_width=True)
 
+        st.markdown("#### ⚡ Quick Apply & Run Saved Strategy")
+        strat_names = strat_df["name"].tolist()
+        q_col1, q_col2, q_col3, q_col4 = st.columns([2, 1, 1, 1])
+        selected_strat = q_col1.selectbox("Select Strategy", strat_names, key="quick_strat_sel")
+        exclusive_mode = q_col2.checkbox("Only this active", value=True, key="exclusive_strat_chk")
+
+        if q_col3.button("⚡ Apply & Run", use_container_width=True):
+            with st.spinner(f"Applying '{selected_strat}' and scanning..."):
+                apply_and_run_strategy(selected_strat, watchlist, timeframe, exclusive=exclusive_mode)
+            st.rerun()
+
+        if q_col4.button("🗑️ Delete", use_container_width=True):
+            c.execute("DELETE FROM strategies WHERE user_id=? AND name=?", (USER_ID, selected_strat))
+            conn.commit()
+            st.success(f"Deleted '{selected_strat}'.")
+            st.rerun()
+
+        with st.expander("✏️ Rename Selected Strategy"):
+            new_s_name = st.text_input("New Strategy Name", value=selected_strat, key="rename_strat_input")
+            if st.button("Save New Name", key="rename_strat_btn"):
+                ok, msg = rename_strategy(selected_strat, new_s_name)
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+    with st.form("new_strat_form"):
+        st.write("➕ Add New Strategy")
+        c1, c2, c3, c4, c5 = st.columns(5)
+        s_name = c1.text_input("Strategy Name", "Crypto_EMA_9_21")
+        s_type = c2.selectbox("Strategy Type", STRATEGY_MODES, index=0)
+        f_ema = c3.number_input("Fast EMA", 2, 100, 9)
+        s_ema = c4.number_input("Slow EMA", 5, 200, 21)
+        t_ema = c5.number_input("3rd EMA (Trend)", 20, 500, 200)
+        c6, c7, c8, c9, c10 = st.columns(5)
+        qty = c6.number_input("Quantity", 0.001, 1000.0, 1.0)
+        use_rsi = c7.checkbox("Use RSI Filter", False)
+        rsi_min = c8.number_input("Min RSI", 10, 90, 50)
+        sl_pct = c9.number_input("Stop-Loss (%)", 0.1, 20.0, 1.0)
+        tp_pct = c10.number_input("Target (%)", 0.1, 50.0, 2.5)
+        apply_immediately = st.checkbox("Apply & Run immediately after saving", value=True)
+        if st.form_submit_button("⚡ Save Strategy"):
+            clean_name = s_name.strip()
+            if not clean_name:
+                st.error("Strategy Name cannot be empty.")
+            else:
+                try:
+                    c.execute(
+                        """INSERT INTO strategies
+                           (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,1,?)""",
+                        (USER_ID, clean_name, f_ema, s_ema, t_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
+                    )
+                    conn.commit()
+                    if apply_immediately:
+                        apply_and_run_strategy(clean_name, watchlist, timeframe, exclusive=True)
+                    st.success(f"Saved '{clean_name}'!")
+                    st.rerun()
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    st.error(f"Strategy '{clean_name}' already exists. Use a different name or Rename it.") 
 USER_ID = st.session_state.user_id
 _, u_col2 = st.columns([5, 1])
 with u_col2:
