@@ -530,7 +530,12 @@ default_active = wl_df[wl_df["active"] == 1]["symbol"].tolist()
 
 col1, col2, col3 = st.columns([2, 1, 1])
 with col1:
-    watchlist = st.multiselect("Active Watchlist Stocks / Crypto", options=saved_symbols, default=default_active)
+    watchlist = st.multiselect(
+    "Active Watchlist Stocks / Crypto",
+    options=saved_symbols,
+    default=default_active,
+    key="active_watchlist_ms",
+)
     with st.form("add_watchlist_form", clear_on_submit=True):
         add_c1, add_c2 = st.columns([3, 1])
         new_sym_raw = add_c1.text_input("Add Stock / Crypto", placeholder="e.g. BTC-USD, ETH-USD, WIPRO.NS, ^NSEI")
