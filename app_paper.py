@@ -539,7 +539,8 @@ with col1:
             if added:
                 st.success(f"Added: {', '.join(added)}")
                 st.rerun()
-
+                else:
+            st.warning("Please enter a valid symbol (e.g. BTC-USD, RELIANCE.NS).")
 with col2:
     timeframe = st.selectbox("Candle Timeframe", ["1m", "5m", "15m", "30m", "1h", "1d"], index=1)
 with col3:
