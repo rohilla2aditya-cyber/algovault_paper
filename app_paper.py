@@ -505,16 +505,10 @@ def apply_and_run_strategy(strategy_name: str, watchlist: list, interval: str, e
         c.execute("UPDATE strategies SET active = 0 WHERE user_id = ?", (USER_ID,))
     c.execute("UPDATE strategies SET active = 1 WHERE user_id = ? AND name = ?", (USER_ID, strategy_name))
     conn.commit()
-    logs = run_algo_engine(watchlist,interval, exclusive: bool = True):
-    if exclusive:
-        c.execute("UPDATE strategies SET active = 0 WHERE user_id = ?", (USER_ID,))
-    c.execute("UPDATE strategies SET active = 1 WHERE user_id = ? AND name = ?", (USER_ID, strategy_name))
-    conn.commit()
     logs = run_algo_engine(watchlist, interval)
     st.session_state.last_scan_logs = [f"⚡ Applied & Ran: {strategy_name}"] + logs
     st.session_state.last_scan_time = datetime.now().strftime("%H:%M:%S")
     return logs
-
 def close_trade_by_id(trade_row, interval: str = "5m", reason: str = "MANUAL"):
     trade_id = int(trade_row["id"])
     sym = trade_row["symbol"]
