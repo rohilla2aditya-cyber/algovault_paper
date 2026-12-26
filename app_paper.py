@@ -1,5 +1,5 @@
 import streamlit as st
-import sqlite3
+from supabase import create_client, Client
 import pandas as pd
 import numpy as np
 import yfinance as yf
@@ -10,7 +10,12 @@ import re
 import plotly.graph_objects as go
 
 # --- PAGE CONFIG ---
-st.set_page_config(page_title="AlgoVault Paper Engine", page_icon="logo.svg", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(
+    page_title="AlgoVault Paper Engine",
+    page_icon="logo.svg",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
 # --- CAPITAL CONFIG ---
 INITIAL_CAPITAL = 10_000_000.0  # ₹1 Crore Virtual Capital per user
@@ -49,7 +54,8 @@ with head_col2:
 
 # --- DYNAMIC HIGH-CONTRAST CSS ---
 if st.session_state.dark_mode:
-    st.markdown("""
+    st.markdown(
+        """
     <style>
         .stApp { background-color: #0b0e14; color: #f8fafc; }
         h1, h2, h3, label, p, span { color: #f1f5f9 !important; }
@@ -70,9 +76,12 @@ if st.session_state.dark_mode:
             font-weight: 700 !important;
         }
     </style>
-    """, unsafe_allow_html=True)
+    """,
+        unsafe_allow_html=True,
+    )
 else:
-    st.markdown("""
+    st.markdown(
+        """
     <style>
         .stApp { background-color: #f8fafc; color: #0f172a; }
         h1, h2, h3, label, p, span { color: #0f172a !important; }
@@ -93,101 +102,76 @@ else:
             font-weight: 700 !important;
         }
     </style>
-    """, unsafe_allow_html=True)
+    """,
+        unsafe_allow_html=True,
+    )
 
-# --- DATABASE SETUP (SQLite - Multi-User Isolated) ---
-conn = sqlite3.connect("paper_trading.db", check_same_thread=False)
-c = conn.cursor()
 
-c.execute('''CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT UNIQUE,
-    username TEXT UNIQUE,
-    password_hash TEXT,
-    created_at TEXT
-)''')
+# --- DATABASE SETUP (Supabase - Persistent Multi-User) ---
+@st.cache_resource
+def get_supabase_client() -> Client:
+    url = st.secrets.get("SUPABASE_URL")
+    key = st.secrets.get("SUPABASE_KEY")
+    if not url or not key:
+        st.error("Missing SUPABASE_URL or SUPABASE_KEY in Streamlit Secrets.")
+        st.stop()
+    return create_client(url, key)
 
-c.execute('''CREATE TABLE IF NOT EXISTS strategies (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id TEXT DEFAULT 'default',
-    name TEXT,
-    fast_ema INTEGER,
-    slow_ema INTEGER,
-    trend_ema INTEGER DEFAULT 200,
-    use_rsi INTEGER,
-    rsi_min INTEGER,
-    sl_pct REAL,
-    tp_pct REAL,
-    qty REAL,
-    active INTEGER DEFAULT 1,
-    strategy_type TEXT DEFAULT 'EMA_TREND',
-    UNIQUE(user_id, name)
-)''')
 
-c.execute('''CREATE TABLE IF NOT EXISTS trades (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id TEXT DEFAULT 'default',
-    symbol TEXT,
-    strategy_name TEXT,
-    side TEXT,
-    qty REAL,
-    entry_price REAL,
-    sl_price REAL,
-    tp_price REAL,
-    exit_price REAL,
-    pnl REAL DEFAULT 0,
-    status TEXT,
-    entry_time TEXT,
-    exit_time TEXT
-)''')
+supabase: Client = get_supabase_client()
 
-c.execute('''CREATE TABLE IF NOT EXISTS watchlist (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id TEXT DEFAULT 'default',
-    symbol TEXT,
-    active INTEGER DEFAULT 1,
-    UNIQUE(user_id, symbol)
-)''')
-conn.commit()
 
-# Migrate old tables if user_id column missing
-for tbl in ["strategies", "trades", "watchlist"]:
-    cols = [row[1] for row in c.execute(f"PRAGMA table_info({tbl})").fetchall()]
-    if "user_id" not in cols:
-        c.execute(f"ALTER TABLE {tbl} ADD COLUMN user_id TEXT DEFAULT 'default'")
-        conn.commit()
+def rows_to_df(rows, columns):
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    return pd.DataFrame(rows)
+
 
 # --- AUTH HELPERS ---
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
 
 def generate_unique_username(email: str) -> str:
     prefix = email.split("@")[0].lower()
     prefix = re.sub(r"[^a-z0-9]", "", prefix)[:10] or "trader"
     for _ in range(20):
         candidate = f"{prefix}_{random.randint(1000, 9999)}"
-        exists = c.execute("SELECT 1 FROM users WHERE username=?", (candidate,)).fetchone()
-        if not exists:
+        res = supabase.table("users").select("id").eq("username", candidate).limit(1).execute()
+        if not res.data:
             return candidate
     return f"{prefix}_{random.randint(10000, 99999)}"
 
+
 def seed_new_user_data(username: str):
     try:
-        c.execute("SELECT COUNT(*) FROM strategies WHERE user_id=?", (username,))
-        if c.fetchone()[0] == 0:
-            c.execute(
-                """INSERT OR IGNORE INTO strategies
-                   (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (username, "EMA_9_21_Trend", 9, 21, 200, 1, 55, 0.5, 1.5, 10, 1, "EMA_TREND"),
-            )
-        c.execute("SELECT COUNT(*) FROM watchlist WHERE user_id=?", (username,))
-        if c.fetchone()[0] == 0:
-            for sym in DEFAULT_WATCHLIST:
-                c.execute("INSERT OR IGNORE INTO watchlist (user_id, symbol, active) VALUES (?, ?, 1)", (username, sym))
-        conn.commit()
-    except sqlite3.IntegrityError:
-        conn.rollback()
+        strat_res = supabase.table("strategies").select("id").eq("user_id", username).limit(1).execute()
+        if not strat_res.data:
+            supabase.table("strategies").upsert(
+                {
+                    "user_id": username,
+                    "name": "EMA_9_21_Trend",
+                    "fast_ema": 9,
+                    "slow_ema": 21,
+                    "trend_ema": 200,
+                    "use_rsi": 1,
+                    "rsi_min": 55,
+                    "sl_pct": 0.5,
+                    "tp_pct": 1.5,
+                    "qty": 10,
+                    "active": 1,
+                    "strategy_type": "EMA_TREND",
+                },
+                on_conflict="user_id,name",
+            ).execute()
+
+        wl_res = supabase.table("watchlist").select("id").eq("user_id", username).limit(1).execute()
+        if not wl_res.data:
+            payload = [{"user_id": username, "symbol": sym, "active": 1} for sym in DEFAULT_WATCHLIST]
+            supabase.table("watchlist").upsert(payload, on_conflict="user_id,symbol").execute()
+    except Exception as e:
+        st.warning(f"Could not seed default data: {e}")
+
 
 # --- AUTHENTICATION GATE ---
 if not st.session_state.user_id:
@@ -212,15 +196,19 @@ if not st.session_state.user_id:
                 if not clean_id or not login_pw:
                     st.error("Please enter both your username/email and password.")
                 else:
-                    row = c.execute(
-                        "SELECT username, email, password_hash FROM users WHERE username = ? OR email = ?",
-                        (clean_id, clean_id),
-                    ).fetchone()
-                    if row and row[2] == hash_password(login_pw):
-                        st.session_state.user_id = row[0]
-                        st.session_state.user_email = row[1]
+                    res = (
+                        supabase.table("users")
+                        .select("username, email, password_hash")
+                        .or_(f"username.eq.{clean_id},email.eq.{clean_id}")
+                        .limit(1)
+                        .execute()
+                    )
+                    row = res.data[0] if res.data else None
+                    if row and row.get("password_hash") == hash_password(login_pw):
+                        st.session_state.user_id = row["username"]
+                        st.session_state.user_email = row["email"]
                         st.session_state.just_registered_username = None
-                        seed_new_user_data(row[0])
+                        seed_new_user_data(row["username"])
                         st.rerun()
                     else:
                         st.error("Invalid username/email or password. If you are new, please switch to the Sign Up tab.")
@@ -240,27 +228,32 @@ if not st.session_state.user_id:
             elif new_pw != new_pw2:
                 st.error("Passwords do not match.")
             else:
-                exists = c.execute(
-                    "SELECT 1 FROM users WHERE username = ? OR email = ?",
-                    (clean_user, clean_mail),
-                ).fetchone()
-                if exists:
+                exists_res = (
+                    supabase.table("users")
+                    .select("id")
+                    .or_(f"username.eq.{clean_user},email.eq.{clean_mail}")
+                    .limit(1)
+                    .execute()
+                )
+                if exists_res.data:
                     st.error("Username or email already exists. Please log in instead.")
                 else:
                     try:
-                        c.execute(
-                            "INSERT INTO users (username, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-                            (clean_user, clean_mail, hash_password(new_pw), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-                        )
-                        conn.commit()
+                        supabase.table("users").insert(
+                            {
+                                "username": clean_user,
+                                "email": clean_mail,
+                                "password_hash": hash_password(new_pw),
+                                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                        ).execute()
                         seed_new_user_data(clean_user)
                         st.session_state.user_id = clean_user
                         st.session_state.user_email = clean_mail
                         st.session_state.just_registered_username = clean_user
                         st.success("Account created! Loading AlgoVault...")
                         st.rerun()
-                    except sqlite3.IntegrityError:
-                        conn.rollback()
+                    except Exception:
                         st.error("Could not create account due to duplicate details.")
     st.stop()
 
@@ -273,6 +266,7 @@ with u_col2:
         st.session_state.last_scan_logs = []
         st.rerun()
 
+
 # --- HELPER FUNCTIONS ---
 def compute_rsi(series, period=14):
     delta = series.diff()
@@ -281,25 +275,30 @@ def compute_rsi(series, period=14):
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
+
 def calc_pnl(side, entry_px, exit_px, qty):
     if str(side).upper() == "SELL":
         return round((float(entry_px) - float(exit_px)) * float(qty), 2)
     return round((float(exit_px) - float(entry_px)) * float(qty), 2)
 
+
 def get_strategy_pnl_stats(strategy_name: str, fallback_capital: float = INITIAL_CAPITAL):
-    row = c.execute(
-        """
-        SELECT COALESCE(SUM(pnl), 0.0), COALESCE(SUM(ABS(entry_price * qty)), 0.0), COUNT(*)
-        FROM trades WHERE user_id = ? AND strategy_name = ? AND status = 'CLOSED'
-        """,
-        (USER_ID, strategy_name),
-    ).fetchone()
-    total_pnl = float(row[0] or 0.0)
-    turnover = float(row[1] or 0.0)
-    closed_count = int(row[2] or 0)
+    res = (
+        supabase.table("trades")
+        .select("pnl, entry_price, qty")
+        .eq("user_id", USER_ID)
+        .eq("strategy_name", strategy_name)
+        .eq("status", "CLOSED")
+        .execute()
+    )
+    rows = res.data or []
+    total_pnl = sum(float(r.get("pnl") or 0.0) for r in rows)
+    turnover = sum(abs(float(r.get("entry_price") or 0.0) * float(r.get("qty") or 0.0)) for r in rows)
+    closed_count = len(rows)
     base_capital = turnover if turnover > 0 else fallback_capital
     pnl_pct = (total_pnl / base_capital) * 100.0 if base_capital > 0 else 0.0
     return round(total_pnl, 2), round(pnl_pct, 2), closed_count
+
 
 def rename_strategy(old_name: str, new_name: str):
     clean_new = (new_name or "").strip()
@@ -307,25 +306,34 @@ def rename_strategy(old_name: str, new_name: str):
         return False, "Strategy name cannot be empty."
     if clean_new == old_name:
         return False, "The new name must be different from the current name."
-    exists = c.execute("SELECT 1 FROM strategies WHERE user_id = ? AND name = ?", (USER_ID, clean_new)).fetchone()
-    if exists:
+    exists = (
+        supabase.table("strategies")
+        .select("id")
+        .eq("user_id", USER_ID)
+        .eq("name", clean_new)
+        .limit(1)
+        .execute()
+    )
+    if exists.data:
         return False, f"A strategy named '{clean_new}' already exists."
-    c.execute("UPDATE strategies SET name = ? WHERE user_id = ? AND name = ?", (clean_new, USER_ID, old_name))
-    c.execute("UPDATE trades SET strategy_name = ? WHERE user_id = ? AND strategy_name = ?", (clean_new, USER_ID, old_name))
-    conn.commit()
+    supabase.table("strategies").update({"name": clean_new}).eq("user_id", USER_ID).eq("name", old_name).execute()
+    supabase.table("trades").update({"strategy_name": clean_new}).eq("user_id", USER_ID).eq("strategy_name", old_name).execute()
     return True, f"Renamed '{old_name}' → '{clean_new}'."
+
 
 def add_watchlist_symbols(raw_text: str):
     parts = [x.strip().upper() for x in raw_text.split(",")]
     added = []
+    payload = []
     for sym in parts:
         if not sym:
             continue
-        c.execute("INSERT OR IGNORE INTO watchlist (user_id, symbol, active) VALUES (?, ?, 1)", (USER_ID, sym))
-        c.execute("UPDATE watchlist SET active=1 WHERE user_id=? AND symbol=?", (USER_ID, sym))
+        payload.append({"user_id": USER_ID, "symbol": sym, "active": 1})
         added.append(sym)
-    conn.commit()
+    if payload:
+        supabase.table("watchlist").upsert(payload, on_conflict="user_id,symbol").execute()
     return added
+
 
 def fetch_candles(symbol, interval="5m"):
     if interval == "1m":
@@ -343,6 +351,7 @@ def fetch_candles(symbol, interval="5m"):
         df.columns = df.columns.get_level_values(0)
     df = df.reset_index()
     return df
+
 
 def check_strategy_signal(df, strat):
     stype = strat.get("strategy_type") or "EMA_TREND"
@@ -398,6 +407,7 @@ def check_strategy_signal(df, strat):
     debug_info = f"Close: {curr_close:.2f} | Fast: {curr_fast:.2f} | Slow: {curr_slow:.2f} | RSI: {curr_rsi:.1f}"
     return signal_side, debug_info
 
+
 def check_overnight_exit(df, trade):
     side = str(trade["side"]).upper()
     sl_px = float(trade["sl_price"])
@@ -432,9 +442,13 @@ def check_overnight_exit(df, trade):
                 return "TARGET HIT", tp_px
     return None, None
 
+
 def run_algo_engine(watchlist, interval):
-    strategies = pd.read_sql_query("SELECT * FROM strategies WHERE active=1 AND user_id=?", conn, params=(USER_ID,))
-    open_trades = pd.read_sql_query("SELECT * FROM trades WHERE status='OPEN' AND user_id=?", conn, params=(USER_ID,))
+    strat_rows = supabase.table("strategies").select("*").eq("user_id", USER_ID).eq("active", 1).execute().data or []
+    open_rows = supabase.table("trades").select("*").eq("user_id", USER_ID).eq("status", "OPEN").execute().data or []
+
+    strategies = pd.DataFrame(strat_rows)
+    open_trades = pd.DataFrame(open_rows)
     logs = []
 
     if strategies.empty:
@@ -451,23 +465,24 @@ def run_algo_engine(watchlist, interval):
             continue
         ltp = float(df["Close"].iloc[-1])
 
-        sym_open = open_trades[open_trades["symbol"] == sym]
+        sym_open = open_trades[open_trades["symbol"] == sym] if not open_trades.empty else pd.DataFrame()
         for _, trade in sym_open.iterrows():
             exit_reason, exit_px = check_overnight_exit(df, trade)
             if exit_reason:
                 pnl = calc_pnl(trade["side"], trade["entry_price"], exit_px, trade["qty"])
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                c.execute(
-                    "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=? AND user_id=?",
-                    (exit_px, pnl, now_str, trade["id"], USER_ID),
-                )
-                conn.commit()
+                supabase.table("trades").update(
+                    {"exit_price": exit_px, "pnl": pnl, "status": "CLOSED", "exit_time": now_str}
+                ).eq("id", int(trade["id"])).eq("user_id", USER_ID).execute()
                 logs.append(f"🔴 EXIT ({trade['side']} {exit_reason}): {sym} @ ₹{exit_px:.2f} | P&L: ₹{pnl}")
 
         for _, strat in strategies.iterrows():
-            already_open = not open_trades[
-                (open_trades["symbol"] == sym) & (open_trades["strategy_name"] == strat["name"])
-            ].empty
+            already_open = (
+                not open_trades.empty
+                and not open_trades[
+                    (open_trades["symbol"] == sym) & (open_trades["strategy_name"] == strat["name"])
+                ].empty
+            )
             if already_open:
                 logs.append(f"⏳ {sym} ({strat['name']}): Position is OPEN (holding until TP, SL, or manual exit).")
                 continue
@@ -477,38 +492,62 @@ def run_algo_engine(watchlist, interval):
                 sl_px = round(ltp * (1 - strat["sl_pct"] / 100), 2)
                 tp_px = round(ltp * (1 + strat["tp_pct"] / 100), 2)
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                c.execute(
-                    """INSERT INTO trades (user_id, symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (USER_ID, sym, strat["name"], "BUY", float(strat["qty"]), ltp, sl_px, tp_px, "OPEN", now_str),
-                )
-                conn.commit()
+                supabase.table("trades").insert(
+                    {
+                        "user_id": USER_ID,
+                        "symbol": sym,
+                        "strategy_name": strat["name"],
+                        "side": "BUY",
+                        "qty": float(strat["qty"]),
+                        "entry_price": ltp,
+                        "sl_price": sl_px,
+                        "tp_price": tp_px,
+                        "exit_price": None,
+                        "pnl": 0.0,
+                        "status": "OPEN",
+                        "entry_time": now_str,
+                        "exit_time": None,
+                    }
+                ).execute()
                 logs.append(f"🟢 AUTO BUY: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
             elif signal_side == "SELL":
                 sl_px = round(ltp * (1 + strat["sl_pct"] / 100), 2)
                 tp_px = round(ltp * (1 - strat["tp_pct"] / 100), 2)
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                c.execute(
-                    """INSERT INTO trades (user_id, symbol, strategy_name, side, qty, entry_price, sl_price, tp_price, status, entry_time)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (USER_ID, sym, strat["name"], "SELL", float(strat["qty"]), ltp, sl_px, tp_px, "OPEN", now_str),
-                )
-                conn.commit()
+                supabase.table("trades").insert(
+                    {
+                        "user_id": USER_ID,
+                        "symbol": sym,
+                        "strategy_name": strat["name"],
+                        "side": "SELL",
+                        "qty": float(strat["qty"]),
+                        "entry_price": ltp,
+                        "sl_price": sl_px,
+                        "tp_price": tp_px,
+                        "exit_price": None,
+                        "pnl": 0.0,
+                        "status": "OPEN",
+                        "entry_time": now_str,
+                        "exit_time": None,
+                    }
+                ).execute()
                 logs.append(f"🟠 AUTO SELL: {sym} ({strat['name']}) @ ₹{ltp:.2f} | SL: ₹{sl_px} | TP: ₹{tp_px}")
             else:
                 logs.append(f"⚪ SKIP: {sym} [{strat['name']}] -> {debug_info}")
 
     return logs
 
+
 def apply_and_run_strategy(strategy_name: str, watchlist: list, interval: str, exclusive: bool = True):
     if exclusive:
-        c.execute("UPDATE strategies SET active = 0 WHERE user_id = ?", (USER_ID,))
-    c.execute("UPDATE strategies SET active = 1 WHERE user_id = ? AND name = ?", (USER_ID, strategy_name))
-    conn.commit()
+        supabase.table("strategies").update({"active": 0}).eq("user_id", USER_ID).execute()
+    supabase.table("strategies").update({"active": 1}).eq("user_id", USER_ID).eq("name", strategy_name).execute()
     logs = run_algo_engine(watchlist, interval)
     st.session_state.last_scan_logs = [f"⚡ Applied & Ran: {strategy_name}"] + logs
     st.session_state.last_scan_time = datetime.now().strftime("%H:%M:%S")
     return logs
+
+
 def close_trade_by_id(trade_row, interval: str = "5m", reason: str = "MANUAL"):
     trade_id = int(trade_row["id"])
     sym = trade_row["symbol"]
@@ -516,26 +555,26 @@ def close_trade_by_id(trade_row, interval: str = "5m", reason: str = "MANUAL"):
     curr_px = float(df_tmp["Close"].iloc[-1]) if not df_tmp.empty else float(trade_row["entry_price"])
     pnl = calc_pnl(trade_row["side"], trade_row["entry_price"], curr_px, trade_row["qty"])
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    c.execute(
-        "UPDATE trades SET exit_price=?, pnl=?, status='CLOSED', exit_time=? WHERE id=? AND user_id=? AND status='OPEN'",
-        (curr_px, pnl, now_str, trade_id, USER_ID),
-    )
-    conn.commit()
+    supabase.table("trades").update(
+        {"exit_price": curr_px, "pnl": pnl, "status": "CLOSED", "exit_time": now_str}
+    ).eq("id", trade_id).eq("user_id", USER_ID).eq("status", "OPEN").execute()
     return f"🔴 {reason} EXIT (#{trade_id} {sym}): @ ₹{curr_px:.2f} | P&L: ₹{pnl}"
 
+
 # --- TOP CONTROLS ---
-wl_df = pd.read_sql_query("SELECT * FROM watchlist WHERE user_id=? ORDER BY symbol", conn, params=(USER_ID,))
-saved_symbols = wl_df["symbol"].tolist()
-default_active = wl_df[wl_df["active"] == 1]["symbol"].tolist()
+wl_rows = supabase.table("watchlist").select("*").eq("user_id", USER_ID).order("symbol").execute().data or []
+wl_df = rows_to_df(wl_rows, ["id", "user_id", "symbol", "active"])
+saved_symbols = wl_df["symbol"].tolist() if not wl_df.empty else []
+default_active = wl_df[wl_df["active"] == 1]["symbol"].tolist() if not wl_df.empty else []
 
 col1, col2, col3 = st.columns([2, 1, 1])
 with col1:
     watchlist = st.multiselect(
-    "Active Watchlist Stocks / Crypto",
-    options=saved_symbols,
-    default=default_active,
-    key="active_watchlist_ms",
-)
+        "Active Watchlist Stocks / Crypto",
+        options=saved_symbols,
+        default=default_active,
+        key="active_watchlist_ms",
+    )
     with st.form("add_watchlist_form", clear_on_submit=True):
         add_c1, add_c2 = st.columns([3, 1])
         new_sym_raw = add_c1.text_input("Add Stock / Crypto", placeholder="e.g. BTC-USD, ETH-USD, WIPRO.NS, ^NSEI")
@@ -552,12 +591,14 @@ with col3:
     st.write("")
     auto_run = st.toggle("🔄 Auto-Run Loop (60s)", value=False)
 
+
 @st.fragment(run_every=60)
 def auto_scan_worker():
     if auto_run:
         st.session_state.last_scan_logs = run_algo_engine(watchlist, timeframe)
         st.session_state.last_scan_time = datetime.now().strftime("%H:%M:%S")
         st.rerun()
+
 
 auto_scan_worker()
 
@@ -575,10 +616,29 @@ if scan_clicked:
         st.rerun()
 
 # --- PORTFOLIO METRICS ---
-all_trades = pd.read_sql_query("SELECT * FROM trades WHERE user_id=?", conn, params=(USER_ID,))
-closed_df = all_trades[all_trades["status"] == "CLOSED"]
-open_df = all_trades[all_trades["status"] == "OPEN"].copy()
-realized_pnl = closed_df["pnl"].sum() if not closed_df.empty else 0.0
+trade_rows = supabase.table("trades").select("*").eq("user_id", USER_ID).execute().data or []
+all_trades = rows_to_df(
+    trade_rows,
+    [
+        "id",
+        "user_id",
+        "symbol",
+        "strategy_name",
+        "side",
+        "qty",
+        "entry_price",
+        "sl_price",
+        "tp_price",
+        "exit_price",
+        "pnl",
+        "status",
+        "entry_time",
+        "exit_time",
+    ],
+)
+closed_df = all_trades[all_trades["status"] == "CLOSED"] if not all_trades.empty else pd.DataFrame()
+open_df = all_trades[all_trades["status"] == "OPEN"].copy() if not all_trades.empty else pd.DataFrame()
+realized_pnl = float(closed_df["pnl"].sum()) if not closed_df.empty else 0.0
 
 unrealized_pnl = 0.0
 if not open_df.empty:
@@ -646,7 +706,27 @@ with tab1:
                 st.rerun()
 
 with tab2:
-    strat_df = pd.read_sql_query("SELECT * FROM strategies WHERE user_id=? ORDER BY id DESC", conn, params=(USER_ID,))
+    strat_rows = (
+        supabase.table("strategies").select("*").eq("user_id", USER_ID).order("id", desc=True).execute().data or []
+    )
+    strat_df = rows_to_df(
+        strat_rows,
+        [
+            "id",
+            "user_id",
+            "name",
+            "fast_ema",
+            "slow_ema",
+            "trend_ema",
+            "use_rsi",
+            "rsi_min",
+            "sl_pct",
+            "tp_pct",
+            "qty",
+            "active",
+            "strategy_type",
+        ],
+    )
     if not strat_df.empty:
         st.dataframe(strat_df, use_container_width=True)
 
@@ -662,8 +742,7 @@ with tab2:
             st.rerun()
 
         if q_col4.button("🗑️ Delete", use_container_width=True):
-            c.execute("DELETE FROM strategies WHERE user_id=? AND name=?", (USER_ID, selected_strat))
-            conn.commit()
+            supabase.table("strategies").delete().eq("user_id", USER_ID).eq("name", selected_strat).execute()
             st.success(f"Deleted '{selected_strat}'.")
             st.rerun()
 
@@ -697,21 +776,37 @@ with tab2:
             if not clean_name:
                 st.error("Strategy Name cannot be empty.")
             else:
-                try:
-                    c.execute(
-                        """INSERT INTO strategies
-                           (user_id, name, fast_ema, slow_ema, trend_ema, use_rsi, rsi_min, sl_pct, tp_pct, qty, active, strategy_type)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,1,?)""",
-                        (USER_ID, clean_name, f_ema, s_ema, t_ema, int(use_rsi), rsi_min, sl_pct, tp_pct, qty, s_type),
-                    )
-                    conn.commit()
+                dup = (
+                    supabase.table("strategies")
+                    .select("id")
+                    .eq("user_id", USER_ID)
+                    .eq("name", clean_name)
+                    .limit(1)
+                    .execute()
+                )
+                if dup.data:
+                    st.error(f"Strategy '{clean_name}' already exists. Use a different name or Rename it.")
+                else:
+                    supabase.table("strategies").insert(
+                        {
+                            "user_id": USER_ID,
+                            "name": clean_name,
+                            "fast_ema": int(f_ema),
+                            "slow_ema": int(s_ema),
+                            "trend_ema": int(t_ema),
+                            "use_rsi": int(use_rsi),
+                            "rsi_min": int(rsi_min),
+                            "sl_pct": float(sl_pct),
+                            "tp_pct": float(tp_pct),
+                            "qty": float(qty),
+                            "active": 1,
+                            "strategy_type": s_type,
+                        }
+                    ).execute()
                     if apply_immediately:
                         apply_and_run_strategy(clean_name, watchlist, timeframe, exclusive=True)
                     st.success(f"Saved '{clean_name}'!")
                     st.rerun()
-                except sqlite3.IntegrityError:
-                    conn.rollback()
-                    st.error(f"Strategy '{clean_name}' already exists. Use a different name or Rename it.")
 
 with tab3:
     if closed_df.empty:
