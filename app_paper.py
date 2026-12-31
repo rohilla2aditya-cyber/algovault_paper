@@ -598,7 +598,7 @@ if not open_df.empty:
 
 net_pnl = realized_pnl + unrealized_pnl
 m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Virtual Capital", f"₹{INITIAL_CAPITAL + net_pnl:,.2f}", f"₹{net_pnl:,.2f
+m1.metric("Virtual Capital", f"₹{INITIAL_CAPITAL + net_pnl:,.2f}", f"₹{net_pnl:,.2f}")
 m2.metric("Realized P&L", f"₹{realized_pnl:,.2f}")
 m3.metric("Unrealized P&L", f"₹{unrealized_pnl:,.2f}")
 m4.metric("Open Positions", len(open_df))
